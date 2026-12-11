@@ -26,6 +26,26 @@ from playlist_arranger.config import (
 )
 
 
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+def _accepts_reason_kwarg(cb) -> bool:
+    """True when *cb* accepts a ``reason=`` keyword argument.
+
+    ``on_buffer_discarded_cb`` historically took a single ``track_info``
+    argument; callbacks that declare ``reason`` (or ``**kwargs``) get the
+    discard reason ("low_signal", "insufficient_coverage", "empty_buffer").
+    """
+    try:
+        import inspect
+
+        params = inspect.signature(cb).parameters
+    except (TypeError, ValueError):
+        return False
+    if "reason" in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 # ─── Dataclass ─────────────────────────────────────────────────────────────────
 
 @dataclasses.dataclass
@@ -94,11 +114,29 @@ class LiveAnalyzeContext:
         # Signature: callable(track_info: dict) → None
         self.on_buffer_submitted_cb: Callable | None = None
 
-        # Buffer-discarded callback — fired when buffer is skipped due to
-        # insufficient coverage (< MIN_COVERAGE_PCT). Used by batch mode to
-        # revert "⏳ Processing" status.
-        # Signature: callable(track_info: dict) → None
+        # Buffer-discarded callback — fired when a buffer is dropped instead of
+        # analysed.  *reason* is one of "insufficient_coverage" (< MIN_COVERAGE_PCT),
+        # "low_signal" (RMS below LOW_SIGNAL_RMS_DB_THRESHOLD) or "empty_buffer"
+        # (nothing was captured).  Used by batch mode to mark the track as
+        # "failed: <reason>" and to stop a silent-capture batch.
+        # Signature: callable(track_info) or callable(track_info, reason=...)
         self.on_buffer_discarded_cb: Callable | None = None
+
+    # ── Callback dispatch ──────────────────────────────────────────────────────
+
+    def _notify_discarded(self, track_info, reason: str):
+        """Fire ``on_buffer_discarded_cb`` with *reason* (1-arg callbacks still work)."""
+        cb = self.on_buffer_discarded_cb
+        if not cb:
+            return
+        try:
+            if _accepts_reason_kwarg(cb):
+                cb(track_info, reason=reason)
+            else:
+                cb(track_info)
+        except Exception:
+            logger.exception("on_buffer_discarded_cb crashed for %s",
+                             track_info.get("name", "?")[:30] if track_info else "?")
 
     # ── Flush ──────────────────────────────────────────────────────────────────
 
@@ -112,6 +150,9 @@ class LiveAnalyzeContext:
         import numpy as np
         if not buf.chunks:
             logger.debug("Flush skipped: empty buffer")
+            # Nothing was captured for this track — report it so batch mode can
+            # mark it as failed instead of silently retrying it forever.
+            self._notify_discarded(buf.track_info, "empty_buffer")
             return False
         y_full = np.concatenate(buf.chunks)
         duration_s = buf.samples_count / max(buf.sample_rate, 1)
@@ -133,13 +174,7 @@ class LiveAnalyzeContext:
                     name, rms_db, LOW_SIGNAL_RMS_DB_THRESHOLD,
                 )
                 # Reuse the existing discard path (same as insufficient coverage).
-                cb = self.on_buffer_discarded_cb
-                if cb:
-                    try:
-                        cb(buf.track_info)
-                    except Exception:
-                        logger.exception("on_buffer_discarded_cb crashed for %s",
-                                         buf.track_info.get("name", "?")[:30] if buf.track_info else "?")
+                self._notify_discarded(buf.track_info, "low_signal")
                 return False
 
             if rms_db < WARN_SIGNAL_RMS_DB_THRESHOLD:
@@ -171,14 +206,8 @@ class LiveAnalyzeContext:
                         coverage_pct * 100, MIN_COVERAGE_PCT * 100,
                         buf.track_info.get("name", "")[:50] if buf.track_info else "?",
                         duration_s, expected_s)
-            # Fire buffer-discarded callback (batch mode reverts Processing status)
-            cb = self.on_buffer_discarded_cb
-            if cb:
-                try:
-                    cb(buf.track_info)
-                except Exception:
-                    logger.exception("on_buffer_discarded_cb crashed for %s",
-                                     buf.track_info.get("name", "?")[:30] if buf.track_info else "?")
+            # Fire buffer-discarded callback (batch mode marks the track as failed)
+            self._notify_discarded(buf.track_info, "insufficient_coverage")
             return False
 
     # ── Sync / buffer lifecycle ────────────────────────────────────────────────

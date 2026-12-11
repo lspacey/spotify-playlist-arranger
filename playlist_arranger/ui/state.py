@@ -51,6 +51,33 @@ analysis_queue: list = []
 analysis_queue_lock = threading.Lock()
 analysis_current_track_id: str | None = None  # set ONLY when worker starts after coverage passes
 
+# Batch-analysis failures for the CURRENT/last run: track_id → reason
+# ("low_signal", "insufficient_coverage", "empty_buffer").  The track stays in
+# the queue and the queue table shows "failed: <reason>" for it instead of the
+# normal DB status.  Cleared when a new batch starts / on a successful analysis.
+analysis_failed_reasons: dict = {}
+
+
+def mark_analysis_failed(track_id: str, reason: str):
+    """Record why *track_id* could not be analysed (shown in the queue table)."""
+    if track_id:
+        analysis_failed_reasons[track_id] = reason
+
+
+def clear_analysis_failed(track_id: str | None = None):
+    """Forget the failure reason for *track_id* (or for every track when None)."""
+    if track_id is None:
+        analysis_failed_reasons.clear()
+    else:
+        analysis_failed_reasons.pop(track_id, None)
+
+
+def get_analysis_failed_reason(track_id: str | None) -> str | None:
+    """Return the recorded failure reason for *track_id*, or None."""
+    if not track_id:
+        return None
+    return analysis_failed_reasons.get(track_id)
+
 
 def clear_playlist():
     """Reset current playlist state."""

@@ -41,8 +41,14 @@ def _setup():
     _ba._batch_track_start_time = 0.0
     _ba._batch_expected_track_id = None
     _ba._batch_play_issued_at = 0.0
+    _ba._batch_confirmed_at = 0.0
     _ba._batch_watchdog_fired_by_track_id = None
     _ba._batch_btn = None
+    # Per-batch bookkeeping (item 1: attempted ids / failure reasons)
+    _ba._batch_attempted_ids.clear()
+    _ba._batch_failed_ids.clear()
+    _ba._batch_low_signal_streak = 0
+    _state.analysis_failed_reasons.clear()
     _state.analysis_queue[:] = []
     _state.save_analysis_queue = lambda: None
     with _ui_pending_lock:
@@ -1332,11 +1338,18 @@ def test_batch_live_queue_growth():
 
     _ps._state.sp = MockSP()
     _ps._state.spotify_device_id = "test-device"
+    # The batch preflight requires an OPEN capture device (item 4).
+    saved_capture_index = _ps._state.audio_capture_device_index
+    saved_stream = _ps._state.stream
+    _ps._state.audio_capture_device_index = 0
+    _ps._state.stream = object()
 
     saved_listen = _ps._start_listening
     saved_analyze = _ps._start_analyzing
+    saved_signal_check = _ps._start_capture_signal_check
     _ps._start_listening = lambda: None
     _ps._start_analyzing = lambda: None
+    _ps._start_capture_signal_check = lambda *a, **kw: None
 
     def _fake_play(sp, uri, device_id=None, confirm=True):
         play_calls.append((uri, device_id))
@@ -1389,8 +1402,11 @@ def test_batch_live_queue_growth():
 
     finally:
         _ps._state.sp = saved_start_playback
+        _ps._state.audio_capture_device_index = saved_capture_index
+        _ps._state.stream = saved_stream
         _ps._start_listening = saved_listen
         _ps._start_analyzing = saved_analyze
+        _ps._start_capture_signal_check = saved_signal_check
         _ba._batch_processing = False
         _ba._batch_current_track_id = None
         _ba._batch_expected_track_id = None

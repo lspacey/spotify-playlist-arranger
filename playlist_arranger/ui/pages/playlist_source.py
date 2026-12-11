@@ -23,6 +23,7 @@ from playlist_arranger.config import (
     SEEK_BACK_MIN_DELTA_MS,
     FREEZE_STALL_POLLS,
     FREEZE_MIN_STALL_SECONDS,
+    LOW_SIGNAL_RMS_DB_THRESHOLD,
 )
 
 from playlist_arranger.analysis import batch_analyzer as _ba
@@ -113,6 +114,8 @@ def _on_analysis_complete(track_info: dict):
         _state.analysis_queue[:] = [t for t in _state.analysis_queue if t.get("id") != tid]
         removed = before - len(_state.analysis_queue)
     # Lock released — all following is outside critical section.
+    # A successful analysis means any earlier "failed: <reason>" marker is stale.
+    _state.clear_analysis_failed(tid)
     if removed == 0:
         # Track already removed by user (batch advance is decoupled — polling
         # thread handles track-changed detection independently).
@@ -141,14 +144,26 @@ def _on_buffer_submitted(track_info: dict):
     tid = track_info.get("id", "") if isinstance(track_info, dict) else ""
     if tid:
         _state.analysis_current_track_id = tid
+        _state.clear_analysis_failed(tid)
+        # A real, analysable buffer breaks the consecutive low-signal streak.
+        _ba.note_batch_track_analyzed()
         logger.debug("Worker started processing: %s", track_info.get("name", "?")[:30])
 
-def _on_buffer_discarded(track_info: dict):
+def _on_buffer_discarded(track_info: dict, reason: str = "insufficient_coverage"):
+    """Buffer dropped instead of analysed — mark the batch track as failed.
+
+    *reason* is "low_signal", "insufficient_coverage" or "empty_buffer".  The
+    track stays in the queue with a "failed: <reason>" status and the batch
+    sequencer skips it (it is never replayed).
+    """
     tid = track_info.get("id", "") if isinstance(track_info, dict) else ""
     if tid and _state.analysis_current_track_id == tid:
         _state.analysis_current_track_id = None
-        logger.debug("Worker discarded (insufficient coverage): %s",
-                     track_info.get("name", "?")[:30] if track_info else "?")
+    name = track_info.get("name", "?")[:30] if isinstance(track_info, dict) else "?"
+    logger.info("Buffer discarded (%s): %s", reason, name)
+    if tid and _ba._batch_processing:
+        _state.mark_analysis_failed(tid, reason)
+        _ba.note_batch_track_failed(tid, reason)
 
 _live_ctx.on_buffer_submitted_cb = _on_buffer_submitted
 _live_ctx.on_buffer_discarded_cb = _on_buffer_discarded
@@ -474,6 +489,197 @@ _api_counter_label = None
 # _ph._notify_playing_track() moved to playlist_arranger/ui/playlist_highlight.py.
 # Use _ph._notify_playing_track(...).
 
+# ─── Batch poll diagnostics (log only on change) ─────────────────────────────
+
+def _log_batch_poll_change(last_key, *, tid, is_playing, device_id, progress_ms=None):
+    """Log one batch poll line, but ONLY when item id / is_playing / device change.
+
+    Replaces the old per-poll ``poll (batch): ...`` debug spam.  Returns the new
+    key so the caller can pass it back on the next poll.
+    """
+    key = (tid, bool(is_playing), device_id)
+    if key == last_key:
+        return last_key
+    logger.info(
+        "poll (batch) change: item=%s is_playing=%r device=%s progress_ms=%r",
+        _short_id(tid), bool(is_playing), _short_id(device_id), progress_ms,
+    )
+    return key
+
+
+# ─── Capture device / signal helpers ─────────────────────────────────────────
+
+def _measure_capture_rms_db(duration_s: float = 5.0, poll_interval: float = 0.25):
+    """Measure the RMS level (dBFS) of the live capture deque over *duration_s*.
+
+    Drains ``capture.audio_deque`` while measuring.  Returns ``None`` when the
+    device produced no samples at all (nothing measurable).
+    """
+    import numpy as np
+    from playlist_arranger.audio.features import _to_mono
+
+    chunks = []
+    deadline = time.time() + max(float(duration_s), 0.0)
+    while True:
+        if _cap.audio_deque is not None:
+            with _cap.audio_lock:
+                if _cap.audio_deque:
+                    chunks.append(np.array(list(_cap.audio_deque), dtype=np.float32))
+                    _cap.audio_deque.clear()
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_interval, remaining))
+
+    if not chunks:
+        return None
+    y = np.concatenate(chunks)
+    channels = getattr(_cap, "actual_channels", 1) or 1
+    mono = _to_mono(y, channels) if channels > 1 else y
+    rms = float(np.sqrt(np.mean(np.square(mono)) + 1e-12))
+    return float(20.0 * np.log10(rms))
+
+
+def _check_batch_capture_signal(duration_s: float = 5.0) -> bool:
+    """Verify the capture device actually carries Spotify's output.
+
+    Returns True when the level is fine (or not measurable), False when the
+    batch was asked to stop because the device is silent.
+    """
+    if not _ba._batch_processing:
+        return True
+    rms_db = _measure_capture_rms_db(duration_s)
+    if not _ba._batch_processing:
+        # The batch was stopped while measuring (user click / error) — do not
+        # report a silence problem for a run that no longer exists.
+        return True
+    if rms_db is None:
+        logger.info("Batch: capture level not measurable yet (no samples) — continuing")
+        return True
+    if rms_db < LOW_SIGNAL_RMS_DB_THRESHOLD:
+        logger.warning(
+            "Batch: capture device is silent (rms_db=%.1f < %.1f) — stopping batch. "
+            "Select the loopback of the output device Spotify plays to.",
+            rms_db, LOW_SIGNAL_RMS_DB_THRESHOLD,
+        )
+        # UI work happens on the main thread via the pending-queue drain.
+        _ba.push_pending_ui({"type": "batch_stop_silent_capture"})
+        return False
+    logger.info("Batch: capture device level OK (rms_db=%.1f)", rms_db)
+    return True
+
+
+def _start_capture_signal_check(duration_s: float = 5.0):
+    """Run :func:`_check_batch_capture_signal` on a daemon thread (never blocks the UI)."""
+    threading.Thread(
+        target=_check_batch_capture_signal, args=(duration_s,), daemon=True,
+    ).start()
+
+
+def _handle_batch_natural_end_and_advance(finished_track_id: str | None):
+    """Finish a naturally-ended batch track and immediately start the next one.
+
+    Spotify autoplay starts a "recommended" track the moment the batch track
+    ends.  That audio must never roll into the next analysis buffer, so capture
+    is paused and the finished buffer is flushed BEFORE the next queue track is
+    started (the play command overrides Spotify's autoplay).
+    """
+    _live_ctx.set_playing(False)
+    _live_ctx.sync_analyze_buffer(None)   # flush the finished track, start nothing
+    logger.info("Batch: natural end of %s — advancing (autoplay ignored)",
+                _short_id(finished_track_id))
+    _batch_advance_to_next(finished_track_id)
+
+
+def _resolve_saved_capture_device_index(devices, persisted_name, saved_index):
+    """Resolve the saved capture device: NAME first, then index.
+
+    Returns ``(index_str_or_None, warning_or_None)``.  A warning is only
+    produced when a saved device exists but neither the name nor the index is
+    present in the enumerated device list.
+    """
+    if persisted_name:
+        for d in devices:
+            if d.get("name") == persisted_name:
+                return str(d.get("index")), None
+    if saved_index is not None:
+        saved_str = str(saved_index)
+        if any(str(d.get("index")) == saved_str for d in devices):
+            return saved_str, None
+    if persisted_name or saved_index is not None:
+        return None, (
+            f"Saved audio capture device (name={persisted_name!r}, index={saved_index!r}) "
+            "not found in the enumerated devices — the device list may have changed "
+            "(plug/unplug). Please reselect."
+        )
+    return None, None
+
+
+def _detect_capture_device(dwell_s: float = 1.5):
+    """Probe every loopback device and return the loudest ``(index, name, rms_db)``.
+
+    Intended to run while Spotify is playing: each loopback device is opened
+    briefly, its RMS is measured, and the loudest one is returned (all measured
+    values are logged at INFO).  The previously selected capture device is
+    restored afterwards.  Returns ``None`` when no loopback produced a signal.
+    """
+    from playlist_arranger.audio.capture import (
+        list_loopback_devices,
+        start_audio_capture,
+        stop_capture,
+    )
+
+    devices = [d for d in list_loopback_devices() if d.get("loopback")]
+    if not devices:
+        logger.warning("Detect capture device: no loopback devices found")
+        return None
+
+    previous_index = _state.audio_capture_device_index
+    if _state.stream is not None:
+        stop_capture(_state.pa, _state.stream)
+        _state.pa = None
+        _state.stream = None
+
+    best = None
+    try:
+        for d in devices:
+            try:
+                pa, stream, _dev_name = start_audio_capture(d["index"])
+            except Exception:
+                logger.exception("Detect capture device: failed to open '%s'", d.get("name"))
+                continue
+            if stream is None:
+                logger.info("Detect capture device: '%s' could not be opened", d.get("name"))
+                continue
+            try:
+                rms_db = _measure_capture_rms_db(dwell_s)
+            finally:
+                stop_capture(pa, stream)
+                _state.pa = None
+                _state.stream = None
+            logger.info(
+                "Detect capture device: '%s' (index=%s) rms_db=%s",
+                d.get("name"), d.get("index"),
+                "n/a" if rms_db is None else f"{rms_db:.1f}",
+            )
+            if rms_db is None:
+                continue
+            if best is None or rms_db > best[2]:
+                best = (int(d["index"]), d.get("name", "?"), rms_db)
+    finally:
+        if previous_index is not None:
+            try:
+                _state.pa, _state.stream, _name = start_audio_capture(previous_index)
+                _state.audio_capture_device_index = previous_index
+            except Exception:
+                logger.exception("Detect capture device: failed to restore the previous device")
+
+    if best is not None:
+        logger.info("Detect capture device: loudest loopback is '%s' (index=%s, rms_db=%.1f)",
+                    best[1], best[0], best[2])
+    return best
+
+
 def _new_seek_state():
     """Return a fresh seek-back / freeze-tracking state dict."""
     return {
@@ -599,6 +805,9 @@ def _card_listen_thread():
 
     last_track_id = None
     _seek_state = _new_seek_state()
+    _batch_end = _ba.new_end_state()   # per-batch-track end/pause detection state
+    _batch_end_track_id = None         # batch track id the end state belongs to
+    _last_poll_log_key = None          # change-only batch poll logging
     last_playing_time = 0.0
     _last_highlighted_id = None
     _last_highlighted_pl = None
@@ -609,6 +818,7 @@ def _card_listen_thread():
 
     while not _listen_stop.is_set():
         try:
+            skip_buffer_sync = False   # autoplay audio must never enter the next buffer
             with _mode_lock:
                 lm = _listen_mode
 
@@ -725,7 +935,6 @@ def _card_listen_thread():
 
             if not cp or not cp.get("is_playing"):
                 _live_ctx.set_playing(False)
-                _live_ctx.sync_analyze_buffer(None)
 
                 # ── Batch start-confirmation timeout (never-started track) ──
                 if _ba.batch_check_start_timeout():
@@ -737,13 +946,50 @@ def _card_listen_thread():
                     ctid = _ba._batch_current_track_id
                     bexpected = _ba._batch_expected_track_id
                     issued_at = _ba._batch_play_issued_at
-                # Only advance if current track was confirmed playing
-                # (bexpected=None means track started and was confirmed).
-                # If bexpected is still set, Spotify hasn't started yet — don't skip.
+                    ctd = _ba._batch_current_track_duration_ms
+                    confirmed_at = _ba._batch_confirmed_at
+
+                # A single paused/stale snapshot must NEVER advance the batch:
+                # only a confirmed natural end may move the sequencer forward.
+                # Transient pauses after a play command used to cut tracks off
+                # after ~2s and made the batch alternate A->B->A->B forever.
                 if bp and ctid is not None and bexpected is None:
-                    logger.debug("Batch sequencer: track stopped, advancing (id=%s)",
-                                 _short_id(ctid))
-                    _batch_advance_to_next(ctid)
+                    if _batch_end_track_id != ctid:
+                        _batch_end = _ba.new_end_state()
+                        _batch_end_track_id = ctid
+                    outcome = _ba.classify_batch_end(
+                        _batch_end,
+                        now=time.time(),
+                        item_id=(cp.get("item") or {}).get("id") if cp else None,
+                        current_track_id=ctid,
+                        duration_ms=ctd,
+                        play_issued_at=issued_at,
+                        confirmed_at=confirmed_at,
+                    )
+                    if outcome == "ended":
+                        logger.info("Batch sequencer: track ended naturally, advancing (id=%s)",
+                                    _short_id(ctid))
+                        _live_ctx.sync_analyze_buffer(None)  # flush the finished track
+                        _batch_advance_to_next(ctid)
+                    elif outcome == "pause_timeout":
+                        logger.warning(
+                            "Batch: playback paused for more than %.0fs - stopping batch analysis",
+                            _ba.BATCH_PAUSE_TIMEOUT_S,
+                        )
+                        _live_ctx.sync_analyze_buffer(None)
+                        _ba.push_pending_ui({"type": "batch_stop_pause_timeout"})
+                    elif outcome == "stale":
+                        logger.debug(
+                            "Batch sequencer: ignoring stale stopped snapshot (item=%s, current=%s)",
+                            _short_id((cp.get("item") or {}).get("id") if cp else None),
+                            _short_id(ctid),
+                        )
+                    else:
+                        # "pause" / "pending_end" / "waiting": never advance, and
+                        # keep the buffer intact so playback can simply resume.
+                        logger.debug("Batch sequencer: not playing (%s) - waiting", outcome)
+                else:
+                    _live_ctx.sync_analyze_buffer(None)
 
                 # Rate-limited diagnostic so the log is never silent while waiting.
                 _now = time.time()
@@ -794,16 +1040,28 @@ def _card_listen_thread():
             _current_track_elapsed = progress_ms
             _current_track = new_track_info
 
-            # Raw-field diagnostics while a batch runs: a future stall can be
-            # diagnosed from the log (progress vs. is_playing vs. device)
-            # without enabling full SPOTIFY_TRACE request dumps.
-            if _ba._batch_processing:
-                logger.debug(
-                    "poll (batch): is_playing=%r progress_ms=%r timestamp=%r "
-                    "item_id=%r device_id=%r",
-                    cp.get("is_playing"), progress_ms, cp.get("timestamp"),
-                    tid, (cp.get("device") or {}).get("id"),
+            # Batch diagnostics: one line per CHANGE (item / is_playing / device)
+            # instead of a debug line on every poll, plus the per-track
+            # end-detection bookkeeping used by classify_batch_end().
+            device_id = (cp.get("device") or {}).get("id")
+            with _ba._batch_lock:
+                bp_now = _ba._batch_processing
+                b_ctid = _ba._batch_current_track_id
+            if bp_now:
+                _last_poll_log_key = _log_batch_poll_change(
+                    _last_poll_log_key,
+                    tid=tid, is_playing=cp.get("is_playing"),
+                    device_id=device_id, progress_ms=progress_ms,
                 )
+                if b_ctid is not None:
+                    if _batch_end_track_id != b_ctid:
+                        _batch_end = _ba.new_end_state()
+                        _batch_end_track_id = b_ctid
+                    if tid == b_ctid:
+                        _batch_end["last_progress_ms"] = progress_ms
+                        _batch_end["last_progress_at"] = time.time()
+                        _batch_end["near_end_polls"] = 0
+                        _batch_end["paused_since"] = None
 
             context = cp.get("context") or {}
             context_uri = context.get("uri", "")
@@ -838,18 +1096,50 @@ def _card_listen_thread():
                 artist = ", ".join(a.get("name", "") for a in (item.get("artists") or []))
                 logger.info("Track started: %s - %s (id=%s, duration=%.0fs)", artist, name, tid[:8] if tid else "?", dur_s)
 
-                # ── Batch interference detection ─────────────────────────────
+                # Batch track-change classification
                 with _ba._batch_lock:
                     bp = _ba._batch_processing
+                    ctid_now = _ba._batch_current_track_id
                     expected = _ba._batch_expected_track_id
-                    batch_btn_ref = _ba._batch_btn
+                    issued_at_now = _ba._batch_play_issued_at
                 if bp:
-                    if expected is not None and tid == expected:
+                    prev_dur_ms = (previous_track_info or {}).get("duration_ms", 0)
+                    batch_action = _ba.classify_batch_track_change(
+                        expected_track_id=expected,
+                        new_track_id=tid,
+                        current_track_id=ctid_now,
+                        duration_ms=prev_dur_ms if expected is None else dur_ms,
+                        last_progress_ms=_batch_end.get("last_progress_ms"),
+                        last_progress_at=_batch_end.get("last_progress_at", 0.0),
+                        play_issued_at=issued_at_now,
+                    )
+                    if batch_action == "confirmed":
                         with _ba._batch_lock:
                             _ba._batch_expected_track_id = None
                             _ba._batch_play_issued_at = 0.0
+                            _ba._batch_confirmed_at = time.time()
                         logger.info("Batch: expected track %s confirmed playing", _short_id(tid))
-                    elif expected is not None and tid != expected:
+                    elif batch_action == "stale":
+                        logger.debug(
+                            "Batch: ignoring stale snapshot (item=%s, expected=%s)",
+                            _short_id(tid), _short_id(expected),
+                        )
+                    elif batch_action == "autoplay_end":
+                        # Natural end + Spotify autoplay: keep the batch running.
+                        # Flush the finished track, then immediately play the next
+                        # unattempted queue track (overrides Spotify's autoplay).
+                        # The autoplay track's audio is never collected because
+                        # capture stays paused and no buffer is created for it.
+                        logger.info(
+                            "Batch: '%s' ended naturally - Spotify autoplayed %s; "
+                            "advancing to the next queue track",
+                            _short_id(ctid_now), _short_id(tid),
+                        )
+                        _handle_batch_natural_end_and_advance(ctid_now)
+                        skip_buffer_sync = True
+                    elif batch_action == "same_track":
+                        logger.debug("Batch: track %s resumed", _short_id(tid))
+                    elif batch_action == "interference":
                         with _ba._batch_lock:
                             _ba._batch_processing = False
                             _ba._batch_expected_track_id = None
@@ -859,7 +1149,7 @@ def _card_listen_thread():
                                        _short_id(expected), _short_id(tid))
                         with _ui_pending_lock:
                             _ui_pending_queue.append({"type": "batch_stopped_interference"})
-                    elif expected is None:
+                    elif batch_action == "external":
                         with _ba._batch_lock:
                             _ba._batch_processing = False
                             _ba._batch_expected_track_id = None
@@ -870,7 +1160,8 @@ def _card_listen_thread():
                         with _ui_pending_lock:
                             _ui_pending_queue.append({"type": "batch_stopped_external"})
 
-                _live_ctx.sync_analyze_buffer(new_track_info)
+                if not skip_buffer_sync:
+                    _live_ctx.sync_analyze_buffer(new_track_info)
                 cb = _on_track_changed_cb
                 if cb:
                     try:
@@ -933,7 +1224,11 @@ def _card_listen_thread():
             pct = min(progress_ms / max(dur_ms, 1) * 100, 100)
             _current_track_status = f"{em}:{es:02d} / {dm}:{ds:02d}  ({pct:.0f}%)"
 
-            if progress_ms < dur_ms * 0.10 or progress_ms > dur_ms * 0.90:
+            if bp_now and _ba.is_batch_end_window(progress_ms, dur_ms):
+                # Batches poll fast in the last seconds of a track so the end
+                # (and Spotify autoplay right after it) is detected promptly.
+                interval = POLL_FAST
+            elif progress_ms < dur_ms * 0.10 or progress_ms > dur_ms * 0.90:
                 interval = POLL_FAST
             else:
                 interval = POLL_NORMAL
@@ -991,7 +1286,32 @@ def _drain_pending_ui_item(item: dict) -> bool:
             # _stop_batch_analysis() already calls _rebuild_queue_ui() internally,
             # so we return False to avoid a redundant second rebuild from the caller.
             _stop_batch_analysis()
-            ui.notify("Batch analysis complete", type="positive")
+            n_ok = item.get("succeeded")
+            n_fail = item.get("failed")
+            if n_ok is None and n_fail is None:
+                ui.notify("Batch analysis complete", type="positive")
+            else:
+                ui.notify(
+                    f"Batch analysis complete — {n_ok or 0} succeeded, {n_fail or 0} failed",
+                    type="positive" if not n_fail else "warning",
+                )
+            return False
+        elif typ in ("batch_stop_silent_capture", "batch_stop_low_signal"):
+            # The capture device carries no audio — every further track would
+            # fail the same way, so stop the batch and leave the queue untouched.
+            _stop_batch_analysis()
+            ui.notify(
+                "Capture device is silent. Select the loopback of the output device "
+                "Spotify plays to.",
+                type="negative",
+            )
+            return False
+        elif typ == "batch_stop_pause_timeout":
+            _stop_batch_analysis()
+            ui.notify(
+                "Playback was paused for more than 60 s — batch analysis stopped.",
+                type="warning",
+            )
             return False
         elif typ == "watchdog_skip":
             ui.notify("Batch: track skipped (insufficient coverage)", type="warning")
@@ -1415,25 +1735,17 @@ def build_spotify_section(set_page_cb):
                 audio_device_options[str(d["index"])] = label
 
             s = _state.get_settings()
-            default_audio_idx = None
             persisted_device_name = app.storage.general.get("audio_capture_device_name")
-            if persisted_device_name:
-                for d in devices:
-                    if d["name"] == persisted_device_name:
-                        default_audio_idx = str(d["index"])
-                        break
-            if default_audio_idx is None:
-                saved_idx = str(s.selected_audio_device_index) if s.selected_audio_device_index is not None else None
-                if saved_idx is not None and saved_idx in audio_device_options:
-                    default_audio_idx = saved_idx
-                else:
-                    default_audio_idx = None
-                    if saved_idx is not None:
-                        logger.warning(
-                            "Saved audio device index %s not found in enumerated devices — "
-                            "device list may have changed (plug/unplug). Please reselect.",
-                            saved_idx,
-                        )
+            # Resolve the saved capture device by NAME first (indices shift when
+            # devices are plugged/unplugged), then by index.  Warn only when both
+            # lookups fail.
+            default_audio_idx, _device_warning = _resolve_saved_capture_device_index(
+                devices, persisted_device_name, s.selected_audio_device_index,
+            )
+            if _device_warning:
+                logger.warning(_device_warning)
+            if default_audio_idx is not None and default_audio_idx not in audio_device_options:
+                default_audio_idx = None
 
             with ui.row().classes("w-full items-start gap-2 mb-2"):
                 # Defensive: only pass value= if it's a valid option key
@@ -1442,6 +1754,39 @@ def build_spotify_section(set_page_cb):
                                                 value=_valid_value).classes("flex-grow")
                 if _valid_value is None and default_audio_idx is not None:
                     ui.label("⚠ Audio device changed — please reselect").classes("text-xs text-orange-500 ml-2")
+
+                def _on_detect_capture_device():
+                    """Probe every loopback device while Spotify plays, select the loudest."""
+                    if not _state.sp:
+                        ui.notify("Connect Spotify first", type="warning")
+                        return
+                    if not _state.spotify_device_id:
+                        ui.notify("Select a Spotify device first", type="warning")
+                        return
+                    if not _state.sp.current_playback():
+                        ui.notify("Start playback in Spotify, then detect the capture device",
+                                  type="warning")
+                        return
+                    best = _detect_capture_device()
+                    if best is None:
+                        ui.notify("No loopback device carried a signal — is Spotify playing?",
+                                  type="warning")
+                        return
+                    idx, dev_name, rms_db = best
+                    app.storage.general["audio_capture_device_name"] = dev_name
+                    if _state.stream:
+                        stop_capture(_state.pa, _state.stream)
+                        _state.pa = None
+                        _state.stream = None
+                    _state.audio_capture_device_index = idx
+                    _state.pa, _state.stream, started_name = start_audio_capture(idx)
+                    audio_device_select.set_value(str(idx))
+                    ui.notify(f"Capture device: '{started_name}' (measured {rms_db:.1f} dB)",
+                              type="positive")
+
+                ui.button(icon="graphic_eq", on_click=_on_detect_capture_device).props(
+                    "flat round dense size=sm"
+                ).tooltip("Detect capture device (probes every loopback while Spotify plays)")
 
                 with ui.row().classes("flex-shrink-0 gap-2 items-start"):
                     ui.html(f'''
@@ -1599,6 +1944,20 @@ def _on_start_batch():
         ui.notify("Connect Spotify and select a device first", type="warning")
         return
 
+    # Preflight: without an open capture device every track would be rejected
+    # for low signal (wrong endpoint / no audio at all) — refuse to start.
+    if _state.audio_capture_device_index is None or _state.stream is None:
+        logger.warning(
+            "Batch: no audio capture device is open (index=%r, stream=%r) — not starting",
+            _state.audio_capture_device_index, _state.stream,
+        )
+        ui.notify(
+            "No audio capture device is open — select the loopback device of the "
+            "Spotify output before starting batch analysis.",
+            type="warning",
+        )
+        return
+
     # Preflight: programmatic playback requires a Premium account and a device
     # that accepts remote control (a restricted device is a common 403 source).
     # After the February 2026 Web API changes GET /me no longer returns
@@ -1627,9 +1986,15 @@ def _on_start_batch():
 
     with _ba._batch_lock:
         _ba._batch_processing = True
+        # Fresh per-batch bookkeeping: attempted ids, failure reasons, streaks.
+        _ba._batch_attempted_ids.clear()
+        _ba._batch_failed_ids.clear()
+        _ba._batch_low_signal_streak = 0
+        _ba._batch_confirmed_at = 0.0
         if _ba._batch_btn is not None:
             _ba._batch_btn.set_text("Stop Batch Analysis")
             _ba._batch_btn.props('color=red')
+    _state.clear_analysis_failed()
 
     _safe_pause_active_playback()
 
@@ -1644,6 +2009,11 @@ def _on_start_batch():
                 "color": "warning",
             })
     _batch_advance_to_next()
+    # Verify the capture device really carries Spotify's output (~5 s) before
+    # letting the whole queue run through a silent loopback.  Runs on a daemon
+    # thread so the UI thread is never blocked; a silent device stops the batch
+    # via the pending-queue drain and leaves the queue untouched.
+    _start_capture_signal_check()
     logger.info("Batch analysis started — %d tracks in queue", len(_state.analysis_queue))
 
 

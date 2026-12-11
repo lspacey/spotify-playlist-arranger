@@ -647,6 +647,32 @@ def confirm_playback(sp, device_id=None, expected_track_id=None, timeout_s=None,
 # can share one devices() call when they run back to back.
 _DEVICE_LIST_CACHE = {"sp": None, "ts": 0.0, "devices": None}
 
+# Last device a player command was CONFIRMED as playing on.  play_track_on_device()
+# uses this to skip the devices() preflight while the target is known to be
+# active — the device list is only re-fetched when a command fails to confirm.
+_CONFIRMED_ACTIVE_DEVICE = {"sp": None, "device_id": None, "ts": 0.0}
+CONFIRMED_ACTIVE_TTL_S = 300.0
+
+
+def _remember_active_device(sp, device_id):
+    """Record that *device_id* was just confirmed playing for *sp*."""
+    if device_id is None:
+        return
+    _CONFIRMED_ACTIVE_DEVICE["sp"] = sp
+    _CONFIRMED_ACTIVE_DEVICE["device_id"] = device_id
+    _CONFIRMED_ACTIVE_DEVICE["ts"] = time.time()
+
+
+def _device_is_known_active(sp, device_id) -> bool:
+    """True when *device_id* was recently CONFIRMED active for *sp*."""
+    if device_id is None:
+        return False
+    return (
+        _CONFIRMED_ACTIVE_DEVICE.get("sp") is sp
+        and _CONFIRMED_ACTIVE_DEVICE.get("device_id") == device_id
+        and (time.time() - _CONFIRMED_ACTIVE_DEVICE.get("ts", 0.0)) < CONFIRMED_ACTIVE_TTL_S
+    )
+
 
 def _get_device_list(sp):
     """Return the device list for *sp*, caching the result briefly."""
@@ -673,7 +699,8 @@ def play_track_on_device(sp, track_uri, device_id=None, confirm=True) -> tuple:
 
     Steps (each logged at INFO):
       1. Preflight the device list (raise if the target device is missing or
-         ``is_restricted``).
+         ``is_restricted``).  Skipped when the target is already known to be
+         active from a previous confirmation — re-checked on failure.
       2. If the target device is present but not ``is_active``, transfer to it
          (``play=False``) so the subsequent play command is not silently dropped.
       3. ``PUT me/player/play`` + confirm. Return ``("play", snapshot)``.
@@ -728,30 +755,41 @@ def play_track_on_device(sp, track_uri, device_id=None, confirm=True) -> tuple:
     def _confirm(timeout_s=None):
         if not confirm:
             return True, None
-        return confirm_playback(sp, device_id, expected_track_id, timeout_s=timeout_s)
+        ok, snap = confirm_playback(sp, device_id, expected_track_id, timeout_s=timeout_s)
+        if ok and (device_id is None or (snap or {}).get("device_id") == device_id):
+            # Remember the confirmed-active device so the next play command can
+            # skip the (expensive) devices() preflight.
+            _remember_active_device(sp, device_id)
+        return ok, snap
 
-    # Step 1 — preflight device list.
-    devices = _get_device_list(sp)
-    if SPOTIFY_TRACE:
-        for d in devices:
-            logger.info(
-                "play_track_on_device: device id=%s name=%r type=%s is_active=%s "
-                "is_restricted=%s volume_percent=%s",
-                d.get("id"), d.get("name"), d.get("type"),
-                d.get("is_active"), d.get("is_restricted"), d.get("volume_percent"),
-            )
-
+    # Step 1 — preflight the device list ONLY when the target is not already
+    # known to be active.  One line is logged for the target device; the
+    # per-device dump belongs to the SPOTIFY_TRACE request/response tracing.
     target = None
-    for d in devices:
-        if d.get("id") == device_id:
-            target = d
-            break
-    if device_id is not None and target is None:
-        raise RuntimeError(f"Target Spotify device '{device_id}' is not in the device list")
-    if target is not None and target.get("is_restricted"):
-        raise RuntimeError(
-            f"Target Spotify device '{device_id}' (name={target.get('name')!r}) is "
-            "restricted and accepts no Web API commands"
+    devices = None
+    known_active = _device_is_known_active(sp, device_id)
+    if device_id is not None and known_active:
+        logger.debug(
+            "play_track_on_device: device %s already confirmed active — skipping device-list preflight",
+            device_id,
+        )
+    else:
+        devices = _get_device_list(sp)
+        target = next((d for d in devices if d.get("id") == device_id), None)
+        if device_id is not None and target is None:
+            logger.warning(
+                "play_track_on_device: target device %s is not in the device list — available: %s",
+                device_id, [d.get("name") for d in devices],
+            )
+            raise RuntimeError(f"Target Spotify device '{device_id}' is not in the device list")
+        if target is not None and target.get("is_restricted"):
+            raise RuntimeError(
+                f"Target Spotify device '{device_id}' (name={target.get('name')!r}) is "
+                "restricted and accepts no Web API commands"
+            )
+        logger.info(
+            "play_track_on_device: target device id=%s name=%r is_active=%s",
+            device_id, (target or {}).get("name"), (target or {}).get("is_active"),
         )
 
     last_snapshot = None
@@ -774,6 +812,25 @@ def play_track_on_device(sp, track_uri, device_id=None, confirm=True) -> tuple:
     if ok:
         logger.info("play_track_on_device: path='play' confirmed")
         return "play", last_snapshot
+
+    # Step 3a — the play command was not confirmed: re-check the device list now
+    # ("re-check only on failure"; the preflight is skipped when the device is
+    # already known to be active, so this is where a vanished device surfaces).
+    if devices is None and device_id is not None:
+        devices = _get_device_list(sp)
+        target = next((d for d in devices if d.get("id") == device_id), None)
+        if target is None:
+            logger.warning(
+                "play_track_on_device: target device %s disappeared from the device list "
+                "after the play command — available: %s",
+                device_id, [d.get("name") for d in devices],
+            )
+            raise RuntimeError(f"Target Spotify device '{device_id}' is not in the device list")
+        logger.info(
+            "play_track_on_device: device list re-checked after failed play — "
+            "id=%s name=%r is_active=%s",
+            device_id, target.get("name"), target.get("is_active"),
+        )
 
     # Step 3b — resume: the target track is already loaded on the target device
     # but paused (is_playing=False, resuming not disallowed).  A bodyless resume

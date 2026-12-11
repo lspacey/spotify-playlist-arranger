@@ -79,6 +79,22 @@ def persist_queue():
     _state.save_analysis_queue()
 
 
+def queue_row_status(track: dict, combined: dict | None = None) -> str:
+    """Status text for one queue row.
+
+    A track that this batch run attempted but could not analyse shows
+    ``failed: <reason>`` (low_signal / insufficient_coverage / empty_buffer)
+    instead of its normal DB status — it stays in the queue and is never
+    replayed.
+    """
+    reason = _state.get_analysis_failed_reason(track.get("id", "")) if _state is not None else None
+    if reason:
+        return f"failed: {reason}"
+    if combined is not None:
+        return combined.get("status", "")
+    return _state.get_track_status(track)
+
+
 def rebuild_queue_ui():
     global _queue_table_ref, _queue_rows_cache, _queue_container
     if _queue_container is None:
@@ -270,6 +286,9 @@ def render_queue_table():
             combined["status"] = status
         else:
             combined = _state.get_track_status_with_desc(t)
+            # A track this batch run could not analyse keeps a visible
+            # "failed: <reason>" status (it stays in the queue, never replayed).
+            combined["status"] = queue_row_status(t, combined=combined)
         rows.append({"idx": i, "name": t.get("name", "")[:42], "artist": t.get("artist", "")[:40],
                      "duration": dur_str, "status": combined["status"],
                      "desc": combined["desc"],
