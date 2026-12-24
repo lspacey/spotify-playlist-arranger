@@ -80,6 +80,8 @@ _ui_pending_queue = collections.deque()
 _ui_pending_lock = threading.Lock()
 _ui_context_lock = threading.Lock()          # serialises remaining with _page_client: from deferred bg-thread sites (_notify_playing_track, _on_analysis_complete)
 _needs_queue_highlight = False               # flag: set by batch_advance_ui_sync drain, consumed after rebuild
+_audio_device_select_ref = None              # Audio Capture Device ui.select (updated on auto-switch)
+_audio_device_option_key_by_name = {}        # device name → select option key (for name-based UI updates)
 
 
 # _ph._sync_now_playing_row_highlight() moved to playlist_arranger/ui/playlist_highlight.py.
@@ -568,15 +570,42 @@ def _check_batch_capture_signal(duration_s: float = 5.0) -> bool:
         logger.info("Batch: capture level not measurable yet (no samples) — continuing")
         return True
     if rms_db < LOW_SIGNAL_RMS_DB_THRESHOLD:
+        opened_name = getattr(_cap, "current_device_name", None) or "?"
+        opened_index = getattr(_cap, "current_device_index", None)
         logger.warning(
             "Batch: capture device is silent (rms_db=%.1f < %.1f, device index=%s name='%s') "
+            "— probing loopback devices for the active output endpoint",
+            rms_db, LOW_SIGNAL_RMS_DB_THRESHOLD, opened_index, opened_name,
+        )
+        # The selected loopback can belong to an idle endpoint (e.g. "Realtek
+        # Digital Output") while Spotify renders to another one.  Probe all
+        # loopbacks and switch to the one that actually carries audio instead
+        # of aborting the batch.
+        switched = None
+        if _ba._batch_processing:
+            try:
+                switched = _auto_switch_silent_capture_device()
+            except Exception:
+                logger.exception("Capture auto-detect failed")
+        if not _ba._batch_processing:
+            return True
+        if switched is not None:
+            logger.info(
+                "Batch: switched to audible capture device '%s' (index=%s, rms_db=%.1f) "
+                "— continuing batch",
+                switched[1], switched[0], switched[2],
+            )
+            return True
+        logger.warning(
+            "Batch: no loopback device carries Spotify's output (selected '%s' rms_db=%.1f < %.1f) "
             "— stopping batch. Select the loopback of the output device Spotify plays to.",
-            rms_db, LOW_SIGNAL_RMS_DB_THRESHOLD,
-            getattr(_cap, "current_device_index", None),
-            getattr(_cap, "current_device_name", None) or "?",
+            opened_name, rms_db, LOW_SIGNAL_RMS_DB_THRESHOLD,
         )
         # UI work happens on the main thread via the pending-queue drain.
-        _ba.push_pending_ui({"type": "batch_stop_silent_capture"})
+        _ba.push_pending_ui({
+            "type": "batch_stop_silent_capture",
+            "device": opened_name,
+        })
         return False
     logger.info(
         "Batch: capture device level OK (rms_db=%.1f, device index=%s name='%s')",
@@ -607,6 +636,74 @@ def _sync_capture_state_from_module(fallback_index=None, fallback_name=None):
     )
     _state.audio_capture_device_name = actual_name or fallback_name
     return _state.audio_capture_device_index, _state.audio_capture_device_name
+
+
+def _auto_switch_silent_capture_device():
+    """Probe loopbacks and switch capture to the loudest audible one.
+
+    Called when the selected capture device measures silence while a batch
+    track is playing — usually because the selected loopback belongs to an
+    endpoint that is not rendering Spotify (e.g. "Realtek Digital Output")
+    while the music goes to another endpoint.  Returns ``(index, name, rms_db)``
+    on success, ``None`` when no loopback carries an audible signal.
+    """
+    best = _detect_capture_device(dwell_s=1.0)
+    if not _ba._batch_processing:
+        return None
+    if best is None:
+        logger.warning("Capture auto-detect: no loopback device carried a signal")
+        return None
+    idx, dev_name, rms_db = best
+    if rms_db < LOW_SIGNAL_RMS_DB_THRESHOLD:
+        logger.warning(
+            "Capture auto-detect: loudest loopback '%s' is still silent "
+            "(rms_db=%.1f < %.1f)",
+            dev_name, rms_db, LOW_SIGNAL_RMS_DB_THRESHOLD,
+        )
+        return None
+
+    from playlist_arranger.audio.capture import start_audio_capture, stop_capture
+
+    # _detect_capture_device restored the previously selected (silent) stream;
+    # replace it with the detected audible loopback (resolved by NAME).
+    if _state.stream is not None:
+        try:
+            stop_capture(_state.pa, _state.stream)
+        except Exception:
+            logger.exception("Capture auto-detect: failed to close previous stream")
+        _state.pa = None
+        _state.stream = None
+
+    _state.pa, _state.stream, _started_name = start_audio_capture(
+        idx, device_name=dev_name,
+    )
+    if _state.stream is None:
+        logger.error(
+            "Capture auto-detect: failed to open detected loopback index=%s name=%r",
+            idx, dev_name,
+        )
+        _state.pa = None
+        return None
+
+    actual_idx, actual_name = _sync_capture_state_from_module(idx, dev_name)
+    # Keep the analyze buffer's sample-rate bookkeeping aligned with the new
+    # stream (drop the silent samples if the rate changed).
+    try:
+        _live_ctx.on_capture_device_changed(_current_track)
+    except Exception:
+        logger.exception("Capture auto-detect: failed to reset analyze buffer")
+
+    logger.info(
+        "Capture auto-detect: switched capture device to '%s' (index=%s, rms_db=%.1f)",
+        actual_name, actual_idx, rms_db,
+    )
+    _ba.push_pending_ui({
+        "type": "batch_capture_switched",
+        "index": actual_idx,
+        "name": actual_name,
+        "rms_db": rms_db,
+    })
+    return actual_idx, actual_name, rms_db
 
 
 def _ensure_batch_capture_stream() -> bool:
@@ -1406,15 +1503,38 @@ def _drain_pending_ui_item(item: dict) -> bool:
                     type="positive" if not n_fail else "warning",
                 )
             return False
+        elif typ == "batch_capture_switched":
+            # Auto-detect found the loopback that actually carries Spotify's
+            # output — point the dropdown/storage at it and inform the user.
+            name = item.get("name") or "?"
+            rms_db = item.get("rms_db")
+            try:
+                key = _audio_device_option_key_by_name.get(name)
+                if key is not None and _audio_device_select_ref is not None:
+                    _audio_device_select_ref.set_value(key)
+            except Exception:
+                logger.exception("Failed to update capture device select after auto-switch")
+            try:
+                app.storage.general["audio_capture_device_name"] = name
+            except Exception:
+                logger.exception("Failed to persist auto-switched capture device name")
+            level = f" (measured {rms_db:.1f} dB)" if isinstance(rms_db, (int, float)) else ""
+            ui.notify(
+                f"Selected capture device was silent — switched to '{name}'{level}",
+                type="warning",
+            )
         elif typ in ("batch_stop_silent_capture", "batch_stop_low_signal"):
             # The capture device carries no audio — every further track would
             # fail the same way, so stop the batch and leave the queue untouched.
             _stop_batch_analysis()
-            ui.notify(
+            msg = (
                 "Capture device is silent. Select the loopback of the output device "
-                "Spotify plays to.",
-                type="negative",
+                "Spotify plays to."
             )
+            dev = item.get("device")
+            if dev:
+                msg += f" (active device: '{dev}')"
+            ui.notify(msg, type="negative")
             return False
         elif typ == "batch_stop_pause_timeout":
             _stop_batch_analysis()
@@ -1706,6 +1826,7 @@ def _inject_desc_tooltip_css():
 
 
 def build_spotify_section(set_page_cb):
+    global _audio_device_select_ref, _audio_device_option_key_by_name
     # _page_client now accessed via _ph._page_client
     _ph._page_client = ui.context.client
     _inject_desc_tooltip_css()
@@ -1843,6 +1964,9 @@ def build_spotify_section(set_page_cb):
             for d in devices:
                 label = f"[{'LOOP' if d['loopback'] else 'IN'}] {d['name'][:50]} ({d['channels']}ch @ {d['sr']}Hz)"
                 audio_device_options[str(d["index"])] = label
+            _audio_device_option_key_by_name = {
+                d["name"]: str(d["index"]) for d in devices
+            }
 
             s = _state.get_settings()
             persisted_device_name = app.storage.general.get("audio_capture_device_name")
@@ -1866,6 +1990,7 @@ def build_spotify_section(set_page_cb):
                 _valid_value = default_audio_idx if default_audio_idx in audio_device_options else None
                 audio_device_select = ui.select(label="Audio Capture Device", options=audio_device_options,
                                                 value=_valid_value).classes("flex-grow")
+                _audio_device_select_ref = audio_device_select
                 if _valid_value is None and default_audio_idx is not None:
                     ui.label("⚠ Audio device changed — please reselect").classes("text-xs text-orange-500 ml-2")
 

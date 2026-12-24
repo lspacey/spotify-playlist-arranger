@@ -720,6 +720,8 @@ def test_check_batch_capture_signal_stops_on_silence(monkeypatch):
     with _ba._batch_lock:
         _ba._batch_processing = True
     monkeypatch.setattr(_ps, "_measure_capture_rms_db", lambda duration_s=5.0: -70.0)
+    # No loopback carries a signal → auto-detect finds nothing → stop.
+    monkeypatch.setattr(_ps, "_detect_capture_device", lambda *a, **kw: None)
     assert _ps._check_batch_capture_signal(0) is False
     assert [i.get("type") for i in _pending_items()] == ["batch_stop_silent_capture"]
 

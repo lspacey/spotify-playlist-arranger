@@ -446,6 +446,34 @@ class LiveAnalyzeContext:
         self._analyze_poll_stop.set()
         logger.info("Analyze poll thread stopped")
 
+    def on_capture_device_changed(self, track_info=None):
+        """Re-align the current buffer after the capture stream moved device.
+
+        If the new stream runs at a different sample rate than the buffer was
+        created with, the buffer is restarted (the samples collected so far are
+        from the previous/silent endpoint and would skew coverage).  Returns
+        True when the buffer was restarted.
+        """
+        with self.mode_lock:
+            buf = self._analyze_buf
+            if buf is None:
+                return False
+            cap_sr = self.capture.actual_sr
+            if buf.sample_rate == cap_sr:
+                return False
+            info = track_info or buf.track_info
+            self._analyze_buf = AnalyzeBuffer(
+                track_id=info.get("id") if info else None,
+                track_info=info,
+                sample_rate=cap_sr,
+            )
+            logger.info(
+                "Analyze buffer restarted after capture device switch "
+                "(sample_rate=%d, track=%s)",
+                cap_sr, info.get("name", "?")[:40] if info else "?",
+            )
+            return True
+
     def flush_before_stop(self):
         """Flush current buffer if unsubmitted (for manual Stop button).
         

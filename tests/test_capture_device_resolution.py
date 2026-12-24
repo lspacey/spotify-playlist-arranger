@@ -249,3 +249,160 @@ def test_ensure_batch_capture_stream_reopens_inactive_stream(monkeypatch):
 def test_ensure_batch_capture_stream_false_without_selection(monkeypatch):
     """No selected device and no stream → False (batch preflight refuses)."""
     assert _ps._ensure_batch_capture_stream() is False
+
+
+# ── Silent selected device → auto-switch to the loopback carrying audio ──────
+
+def _pending_items():
+    with _ps._ui_pending_lock:
+        return list(_ps._ui_pending_queue)
+
+
+def test_silent_capture_auto_switches_to_audible_loopback(monkeypatch):
+    """Silent selected loopback (e.g. Realtek Digital Output) → switch & continue.
+
+    Reproduces the reported batch failure: selected loopback is on an idle
+    endpoint (rms -68.7 dB) while the music goes to another loopback.
+    """
+    from playlist_arranger.analysis import live_buffer as _lb
+
+    with _ps._ba._batch_lock:
+        _ps._ba._batch_processing = True
+    with _ps._ui_pending_lock:
+        _ps._ui_pending_queue.clear()
+
+    opened_stream = _FakeStream({"input_device_index": 0})
+    opened_stream.start_stream()
+    _state.stream = opened_stream
+    _state.pa = "pa-old"
+    _state.audio_capture_device_index = 14
+    _state.audio_capture_device_name = "Realtek Digital Output [Loopback]"
+    monkeypatch.setattr(_cap, "current_device_index", 14)
+    monkeypatch.setattr(_cap, "current_device_name", "Realtek Digital Output [Loopback]")
+
+    monkeypatch.setattr(_ps, "_measure_capture_rms_db", lambda duration_s=5.0: -68.7)
+    monkeypatch.setattr(
+        _ps, "_detect_capture_device",
+        lambda dwell_s=1.0: (2, "Headset [Loopback]", -15.2),
+    )
+    opened_calls = []
+
+    def fake_start(index=None, device_name=None):
+        opened_calls.append((index, device_name))
+        s = _FakeStream({"input_device_index": 2})
+        s.start_stream()
+        _cap.current_device_index = 2
+        _cap.current_device_name = "Headset [Loopback]"
+        return "pa-new", s, "Headset [Loopback]"
+
+    monkeypatch.setattr(_cap, "start_audio_capture", fake_start)
+    stopped = []
+    monkeypatch.setattr(_cap, "stop_capture", lambda pa, st: stopped.append(st))
+    buffer_resets = []
+    monkeypatch.setattr(_ps._live_ctx, "on_capture_device_changed",
+                        lambda track_info=None: buffer_resets.append(track_info) or False)
+
+    assert _ps._check_batch_capture_signal(0) is True
+    assert stopped == [opened_stream]
+    assert opened_calls == [(2, "Headset [Loopback]")]
+    assert _state.audio_capture_device_index == 2
+    assert _state.audio_capture_device_name == "Headset [Loopback]"
+    assert _state.stream is not opened_stream
+    assert len(buffer_resets) == 1
+    types = [i.get("type") for i in _pending_items()]
+    assert types == ["batch_capture_switched"]
+    item = _pending_items()[0]
+    assert item["name"] == "Headset [Loopback]"
+    assert item["index"] == 2
+
+
+def test_silent_capture_auto_switch_fails_when_all_loopbacks_silent(monkeypatch):
+    """If even the loudest loopback is silent/below threshold, stop the batch."""
+    with _ps._ba._batch_lock:
+        _ps._ba._batch_processing = True
+    with _ps._ui_pending_lock:
+        _ps._ui_pending_queue.clear()
+
+    monkeypatch.setattr(_ps, "_measure_capture_rms_db", lambda duration_s=5.0: -70.0)
+    monkeypatch.setattr(
+        _ps, "_detect_capture_device",
+        lambda dwell_s=1.0: (2, "Headset [Loopback]", -60.0),
+    )
+    called = []
+    monkeypatch.setattr(_cap, "start_audio_capture",
+                        lambda *a, **k: called.append((a, k)))
+
+    assert _ps._check_batch_capture_signal(0) is False
+    assert called == []
+    assert [i.get("type") for i in _pending_items()] == ["batch_stop_silent_capture"]
+
+
+def test_drain_batch_capture_switched_updates_select_storage_and_notifies(monkeypatch):
+    """Drain handler syncs dropdown + storage and shows a warning."""
+    notifies = []
+    monkeypatch.setattr(_ps.ui, "notify", lambda msg, type=None: notifies.append(msg))
+
+    class _FakeSelect:
+        def __init__(self):
+            self.value = None
+        def set_value(self, v):
+            self.value = v
+
+    sel = _FakeSelect()
+    monkeypatch.setattr(_ps, "_audio_device_select_ref", sel)
+    monkeypatch.setattr(
+        _ps, "_audio_device_option_key_by_name",
+        {"Headset [Loopback]": "2", "Realtek Digital Output [Loopback]": "14"},
+    )
+
+    stored = {}
+    class _FakeStorage:
+        class general:
+            pass
+    _FakeStorage.general = stored
+    monkeypatch.setattr(_ps, "app", type("App", (), {"storage": _FakeStorage})())
+
+    _ps._drain_pending_ui_item({
+        "type": "batch_capture_switched",
+        "index": 2,
+        "name": "Headset [Loopback]",
+        "rms_db": -15.2,
+    })
+
+    assert sel.value == "2"
+    assert stored["audio_capture_device_name"] == "Headset [Loopback]"
+    assert any("switched to 'Headset [Loopback]'" in m for m in notifies)
+
+
+def test_on_capture_device_changed_restarts_buffer_on_sample_rate_change():
+    """LiveAnalyzeContext resets its buffer when capture sample rate changes."""
+    from playlist_arranger.analysis import live_buffer as _lb
+
+    class _Cap:
+        actual_sr = 48000
+        actual_channels = 2
+        audio_deque = None
+        audio_lock = threading.Lock()
+
+    ctx = _lb.LiveAnalyzeContext(
+        mode_lock=threading.Lock(),
+        is_analyze_mode=lambda: True,
+        capture_module=_Cap,
+        save_track_worker_fn=lambda **kw: None,
+    )
+    ctx._analyze_buf = _lb.AnalyzeBuffer(
+        track_id="t1",
+        track_info={"id": "t1", "name": "Track", "duration_ms": 200000},
+        sample_rate=44100,
+        chunks=[],
+        samples_count=123,
+    )
+    assert ctx.on_capture_device_changed() is True
+    buf = ctx._analyze_buf
+    assert buf is not None
+    assert buf.sample_rate == 48000
+    assert buf.samples_count == 0
+    assert buf.track_id == "t1"
+
+    # Same sample rate → buffer kept as-is.
+    assert ctx.on_capture_device_changed() is False
