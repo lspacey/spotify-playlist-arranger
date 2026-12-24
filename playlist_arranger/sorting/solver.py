@@ -341,7 +341,12 @@ def _swap_delta(order, i, j, D):
 
 
 def _auto_temperatures(D):
-    """Choose annealing temperatures from the actual score differences."""
+    """Legacy temperature heuristic kept for compatibility.
+
+    The directed candidate-guided local search no longer relies on an
+    exponential temperature schedule; it uses first-improvement descent plus
+    iterated-local-search kicks.
+    """
     off = D[~np.eye(D.shape[0], dtype=bool)]
     scale = float(np.std(off)) if off.size else 0.0
     if scale < 1e-7:
@@ -352,14 +357,313 @@ def _auto_temperatures(D):
     return t_start, t_end
 
 
+# ── Fast list-based route helpers (O(1) move deltas) ─────────────────────────
+
+def _path_cost_fast(order, D):
+    """Path cost using ``D[a][b]`` row indexing (Python lists or numpy)."""
+    total = 0.0
+    for k in range(len(order) - 1):
+        total += D[order[k]][order[k + 1]]
+    return total
+
+
+def _relocate_delta_fast(order, i, length, dst, D):
+    """O(1) delta for moving block ``order[i:i+length]`` to reduced index dst.
+
+    ``dst`` follows ``pop(i)`` + ``insert(dst, block)`` semantics: it is an
+    index in the list after removing the block (0..n-length).
+    """
+    n = len(order)
+    if length <= 0 or i < 0 or i + length > n or dst == i:
+        return 0.0
+    reduced_len = n - length
+    if dst < 0 or dst > reduced_len:
+        return 0.0
+
+    first = order[i]
+    last = order[i + length - 1]
+    prev_node = order[i - 1] if i > 0 else None
+    next_node = order[i + length] if i + length < n else None
+
+    delta = 0.0
+    if prev_node is not None:
+        delta -= D[prev_node][first]
+    if next_node is not None:
+        delta -= D[last][next_node]
+    if prev_node is not None and next_node is not None:
+        delta += D[prev_node][next_node]
+
+    before = (order[dst - 1] if dst - 1 < i else order[dst - 1 + length]) \
+        if dst > 0 else None
+    after = (order[dst] if dst < i else order[dst + length]) \
+        if dst < reduced_len else None
+
+    if before is not None and after is not None:
+        delta -= D[before][after]
+    if before is not None:
+        delta += D[before][first]
+    if after is not None:
+        delta += D[last][after]
+    return delta
+
+
+def _swap_delta_fast(order, i, j, D):
+    """O(1) delta for swapping two positions in a directed path."""
+    if i == j:
+        return 0.0
+    if i > j:
+        i, j = j, i
+    n = len(order)
+    x, y = order[i], order[j]
+    if j == i + 1:
+        delta = D[y][x] - D[x][y]
+        if i > 0:
+            prev_node = order[i - 1]
+            delta += D[prev_node][y] - D[prev_node][x]
+        if j + 1 < n:
+            next_node = order[j + 1]
+            delta += D[x][next_node] - D[y][next_node]
+        return delta
+
+    prev_i = order[i - 1] if i > 0 else None
+    next_i = order[i + 1]
+    prev_j = order[j - 1]
+    next_j = order[j + 1] if j + 1 < n else None
+
+    delta = 0.0
+    if prev_i is not None:
+        delta += D[prev_i][y] - D[prev_i][x]
+    delta += D[y][next_i] - D[x][next_i]
+    delta += D[prev_j][x] - D[prev_j][y]
+    if next_j is not None:
+        delta += D[x][next_j] - D[y][next_j]
+    return delta
+
+
+def _apply_relocate_fast(order, i, length, dst):
+    block = order[i:i + length]
+    del order[i:i + length]
+    order[dst:dst] = block
+
+
+def _nearest_neighbor_order(free_ids, start, D):
+    """Pure-Python nearest-neighbour path over *free_ids* starting at *start*.
+
+    If *start* is one of *free_ids*, it is emitted first and excluded from the
+    remaining candidates (avoids the self-pick the legacy helper made).
+    """
+    if not free_ids:
+        return []
+    remaining = list(free_ids)
+    if start in remaining:
+        remaining.remove(start)
+        order = [start]
+    else:
+        order = []
+    current = start
+    while remaining:
+        best_idx = 0
+        best_val = D[current][remaining[0]]
+        for idx in range(1, len(remaining)):
+            val = D[current][remaining[idx]]
+            if val < best_val:
+                best_val = val
+                best_idx = idx
+        nxt = remaining.pop(best_idx)
+        order.append(nxt)
+        current = nxt
+    return order
+
+
+def _build_candidate_lists(all_ids, D, k):
+    """Nearest-neighbour candidate targets for each track (directed-aware)."""
+    cands = {}
+    for x in all_ids:
+        row = D[x]
+        others = [y for y in all_ids if y != x]
+        others.sort(key=lambda y: (row[y] if row[y] < D[y][x] else D[y][x], y))
+        cands[x] = others[:k]
+    return cands
+
+
+def _relocate_allowed(order, i, length, dst, anchors_set,
+                      anchor_positions, slot_open):
+    """Check that inserting order[i:i+length] at reduced index dst stays in
+    an open anchor slot.  Only anchors shift indices when the block moves."""
+    if not anchors_set:
+        return True
+    count = 0
+    for p in anchor_positions:
+        if p < i:
+            new_p = p
+        elif p >= i + length:
+            new_p = p - length
+        else:
+            return False  # block overlaps an anchor
+        if new_p < dst:
+            count += 1
+    if count >= len(slot_open):
+        return False
+    return bool(slot_open[count])
+
+
+def _candidate_descent(order, cost, D, cands, budget, anchors_set,
+                       anchor_ids, slot_open):
+    """First-improvement descent over candidate blocks (len 1-3) and swaps.
+
+    Every delta evaluation consumes one unit of *budget*.  Returns
+    ``(order, cost, used)``.
+    """
+    order = list(order)
+    n = len(order)
+    used = 0
+    while used < budget:
+        improved = False
+        pos = [0] * n
+        for idx, x in enumerate(order):
+            pos[x] = idx
+        anchor_pos = ([pos[a] for a in anchor_ids]
+                      if anchors_set else [])
+
+        for length in (1, 2, 3):
+            if length > n:
+                continue
+            for i in range(n - length + 1):
+                if used >= budget:
+                    return order, cost, used
+                block = order[i:i + length]
+                if anchors_set and any(x in anchors_set for x in block):
+                    continue
+                targets = set()
+                for x in block:
+                    targets.update(cands[x])
+                accepted = False
+                for y in targets:
+                    if used >= budget:
+                        return order, cost, used
+                    j = pos[y]
+                    if i <= j < i + length:
+                        continue
+                    d1 = j if j < i else j - length
+                    for dst in (d1, d1 + 1):
+                        if dst == i or dst < 0 or dst > n - length:
+                            continue
+                        if anchors_set and not _relocate_allowed(
+                            order, i, length, dst, anchors_set,
+                            anchor_pos, slot_open,
+                        ):
+                            continue
+                        used += 1
+                        delta = _relocate_delta_fast(order, i, length, dst, D)
+                        if delta < -1e-12:
+                            _apply_relocate_fast(order, i, length, dst)
+                            cost += delta
+                            improved = True
+                            accepted = True
+                            for k, x in enumerate(order):
+                                pos[x] = k
+                            if anchors_set:
+                                anchor_pos = [pos[a] for a in anchor_ids]
+                            break
+                    if accepted:
+                        # Order/index layout changed; rescan from the next
+                        # outer position using a fresh block.
+                        break
+
+        # Swaps between free tracks (anchors never move).
+        for i in range(n):
+            if used >= budget:
+                return order, cost, used
+            x = order[i]
+            if anchors_set and x in anchors_set:
+                continue
+            for y in cands[x]:
+                if anchors_set and y in anchors_set:
+                    continue
+                j = pos[y]
+                if j <= i:
+                    continue
+                if used >= budget:
+                    return order, cost, used
+                used += 1
+                delta = _swap_delta_fast(order, i, j, D)
+                if delta < -1e-12:
+                    order[i], order[j] = order[j], order[i]
+                    cost += delta
+                    improved = True
+                    pos[x], pos[y] = j, i
+
+        if not improved:
+            break
+    return order, cost, used
+
+
+def _perturb_order(order, rng, anchors_set, slot_open):
+    """Apply a few random legal kicks to escape a local optimum."""
+    n = len(order)
+    if n < 2:
+        return list(order)
+    p = list(order)
+    max_kicks = max(2, min(n, 2 + n // 10))
+    kicks = rng.randint(2, max_kicks)
+
+    for _ in range(kicks):
+        if not anchors_set:
+            if rng.random() < 0.6:
+                length = rng.choice((1, 1, 2, 3))
+                if length >= n:
+                    length = 1
+                i = rng.randrange(n - length + 1)
+                dst = rng.randrange(n - length + 1)
+                if dst != i:
+                    _apply_relocate_fast(p, i, length, dst)
+            else:
+                a, b = rng.sample(range(n), 2)
+                p[a], p[b] = p[b], p[a]
+            continue
+
+        free_positions = [i for i, x in enumerate(p) if x not in anchors_set]
+        if not free_positions:
+            break
+        if len(free_positions) >= 2 and rng.random() < 0.5:
+            a, b = rng.sample(free_positions, 2)
+            p[a], p[b] = p[b], p[a]
+            continue
+
+        length = rng.choice((1, 1, 2, 3))
+        length = min(length, len(free_positions))
+        starts = [
+            i for i in range(n - length + 1)
+            if all(p[i + k] not in anchors_set for k in range(length))
+        ]
+        if not starts:
+            continue
+        i = rng.choice(starts)
+        anchor_positions = [idx for idx, x in enumerate(p) if x in anchors_set]
+        red_len = n - length
+        legal = [
+            dst for dst in range(red_len + 1)
+            if dst != i and _relocate_allowed(
+                p, i, length, dst, anchors_set,
+                anchor_positions, slot_open,
+            )
+        ]
+        if legal:
+            _apply_relocate_fast(p, i, length, rng.choice(legal))
+    return p
+
+
 def _solve_atsp_with_anchors(
     all_ids, anchors, slots, D, iterations=None, T_start=None, T_end=None,
     stagnation_limit=None,
 ):
-    """Annealing over canonical slot contents with directed local moves.
+    """Directed ATSP path solver with anchor/slot constraints.
 
-    Anchors stay in their given order. Reversals, insertions and swaps operate
-    within a slot; relocations may move a free track between open slots.
+    Uses nearest-neighbour construction followed by candidate-guided
+    first-improvement local search (block relocations of length 1-3 and
+    swaps) with iterated-local-search kicks.  ``T_start``/``T_end`` and
+    ``stagnation_limit`` are accepted for backward compatibility; the search
+    is convergence/budget driven instead of temperature driven.
     """
     all_ids = list(all_ids)
     n = len(all_ids)
@@ -367,11 +671,10 @@ def _solve_atsp_with_anchors(
         return all_ids
 
     anchors = list(anchors)
-    free_ids = [x for x in all_ids if x not in set(anchors)]
+    anchor_set = set(anchors)
+    free_ids = [x for x in all_ids if x not in anchor_set]
     if iterations is None:
         iterations = max(n * 500, 5000)
-    if stagnation_limit is None:
-        stagnation_limit = max(500, n * 50)
 
     if not anchors:
         slots = [True]
@@ -379,125 +682,75 @@ def _solve_atsp_with_anchors(
     slot_open = (list(slots) + [False] * n_slots)[:n_slots]
     open_slots = [i for i, value in enumerate(slot_open) if value]
     if not open_slots:
-        return [x for x in all_ids if x in set(anchors)]
+        return [x for x in all_ids if x in anchor_set]
 
-    shuffled = list(free_ids)
-    random.shuffle(shuffled)
-    slot_contents = [[] for _ in range(n_slots)]
-    if anchors:
+    # Fast row-indexable copy of the distance matrix.
+    Dl = D.tolist() if hasattr(D, "tolist") else D
+
+    # ── Initialization: NN inside each open slot / full free route ───────
+    if not anchors:
+        start = random.choice(free_ids) if free_ids else all_ids[0]
+        order = _nearest_neighbor_order(free_ids, start, Dl)
+    else:
+        shuffled = list(free_ids)
+        random.shuffle(shuffled)
+        slot_contents = [[] for _ in range(n_slots)]
         for idx, tid in enumerate(shuffled):
             slot_contents[open_slots[idx % len(open_slots)]].append(tid)
-    else:
-        slot_contents[open_slots[0]] = shuffled
-
-    for si in open_slots:
-        contents = slot_contents[si]
-        if len(contents) < 2:
-            continue
-        if random.random() < 0.5:
+        for si in open_slots:
+            contents = slot_contents[si]
+            if len(contents) < 2:
+                continue
             start = anchors[si - 1] if si > 0 else contents[0]
-            slot_contents[si] = _nearest_neighbor_init(contents, start, D)
-        else:
-            random.shuffle(contents)
-
-    def build_order():
-        result = []
+            slot_contents[si] = _nearest_neighbor_order(contents, start, Dl)
+        order = []
         for si in range(n_slots):
-            result.extend(slot_contents[si])
+            order.extend(slot_contents[si])
             if si < len(anchors):
-                result.append(anchors[si])
-        return result
+                order.append(anchors[si])
 
-    order = build_order()
-    current_cost = _path_cost(order, D)
-    best_cost = current_cost
-    best_slots = copy.deepcopy(slot_contents)
+    cost = _path_cost_fast(order, Dl)
+    best_order = list(order)
+    best_cost = cost
 
-    auto_start, auto_end = _auto_temperatures(D)
-    T = float(T_start) if T_start is not None else auto_start
-    end_T = float(T_end) if T_end is not None else auto_end
-    cooling = (end_T / T) ** (1.0 / max(iterations, 1))
+    k = min(16, max(1, n - 1))
+    cands = _build_candidate_lists(all_ids, Dl, k)
+    anchor_ids = list(anchors)
 
-    no_improve = 0
-    for it in range(iterations):
-        proposal = random.random()
-        candidate = None
-        new_order = None
-        delta = 0.0
+    # Ensure small instances get enough evaluations to converge.
+    budget = max(int(iterations), 4 * n * n)
+    used_total = 0
+    order, cost, used = _candidate_descent(
+        order, cost, Dl, cands, budget, anchor_set,
+        anchor_ids, slot_open,
+    )
+    used_total += used
+    if cost < best_cost - 1e-12:
+        best_order, best_cost = order, cost
 
-        if len(open_slots) >= 2 and proposal >= 0.85:
-            si = random.choice(open_slots)
-            if not slot_contents[si]:
-                T *= cooling
-                continue
-            sj = random.choice([s for s in open_slots if s != si])
-            idx = random.randrange(len(slot_contents[si]))
-            tid = slot_contents[si][idx]
-            ins = random.randrange(len(slot_contents[sj]) + 1)
-            delta, new_order = _inter_slot_move_delta(
-                si, idx, sj, ins, tid, order, D, slot_contents, anchors,
+    kicks = 0
+    max_kicks = max(20, n)
+    while used_total < budget and kicks < max_kicks:
+        kicks += 1
+        if n <= 12 and not anchors and random.random() < 0.5:
+            candidate_order = list(all_ids)
+            random.shuffle(candidate_order)
+        else:
+            candidate_order = _perturb_order(
+                best_order, random, anchor_set, slot_open,
             )
-            candidate = copy.deepcopy(slot_contents)
-            candidate[si].pop(idx)
-            candidate[sj].insert(ins, tid)
-        else:
-            movable = [s for s in open_slots if len(slot_contents[s]) >= 2]
-            if not movable:
-                T *= cooling
-                continue
-            si = random.choice(movable)
-            sl = slot_contents[si]
-            start = sum(len(slot_contents[k]) + (1 if k < len(anchors) else 0)
-                        for k in range(si))
-            candidate = copy.deepcopy(slot_contents)
-            csl = candidate[si]
-
-            if proposal < 0.35:
-                i, j = sorted(random.sample(range(len(sl)), 2))
-                delta = _reversal_delta(order, start + i, start + j, D)
-                csl[i:j + 1] = csl[i:j + 1][::-1]
-            elif proposal < 0.665:
-                i, j = random.sample(range(len(sl)), 2)
-                delta = _insertion_delta(order, start + i, start + j, D)
-                item = csl.pop(i)
-                csl.insert(j, item)
-            else:
-                i, j = random.sample(range(len(sl)), 2)
-                delta = _swap_delta(order, start + i, start + j, D)
-                csl[i], csl[j] = csl[j], csl[i]
-
-            new_order = build_order_from(candidate, anchors)
-
-        if delta < 0 or random.random() < math.exp(-min(delta / T, 700)):
-            slot_contents = candidate
-            order = new_order
-            current_cost += delta
-            if current_cost < best_cost:
-                best_cost = current_cost
-                best_slots = copy.deepcopy(slot_contents)
-                no_improve = 0
-            else:
-                no_improve += 1
-        else:
-            no_improve += 1
-
-        T *= cooling
-
-        if it and it % 1000 == 0:
-            full = _path_cost(order, D)
-            if abs(full - current_cost) > 1e-6 * (abs(full) + 1.0):
-                current_cost = full
-                order = build_order()
-                if full < best_cost:
-                    best_cost = full
-                    best_slots = copy.deepcopy(slot_contents)
-                    no_improve = 0
-
-        if no_improve >= stagnation_limit and T <= end_T * 10.0:
+        candidate_cost = _path_cost_fast(candidate_order, Dl)
+        new_order, new_cost, used = _candidate_descent(
+            candidate_order, candidate_cost, Dl, cands,
+            budget - used_total, anchor_set, anchor_ids, slot_open,
+        )
+        used_total += used
+        if new_cost < best_cost - 1e-12:
+            best_order, best_cost = new_order, new_cost
+        if used == 0:
             break
 
-    slot_contents[:] = best_slots
-    return build_order()
+    return best_order
 
 
 def build_order_from(slot_contents, anchors):
@@ -695,8 +948,8 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
             _log(f"Using cached component scores ({n_total}×{n_total})")
         else:
             _log(
-                f"Building component scores for {n_total} tracks "
-                f"({n_total*n_total} pairs)..."
+                f"Building distance matrix component scores for {n_total} "
+                f"tracks ({n_total*n_total} pairs)..."
             )
             model = build_scoring_model(
                 all_tracks, embeddings, scoring_config,
@@ -745,18 +998,27 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
 
         _log(
             f"SA: up to {N_RUNS} runs × {iters} proposals, "
-            "temperatures calibrated from current distances"
+            "candidate-guided local search"
         )
         best_order, best_cost = None, float("inf")
+        no_improve_runs = 0
         for run in range(N_RUNS):
             candidate = _solve_atsp_with_anchors(
                 all_indices, anchors_idx, slots, D, iterations=iters,
             )
             cost = _path_cost(candidate, D)
-            if cost < best_cost:
+            if cost < best_cost - 1e-12:
                 best_cost, best_order = cost, candidate
-            if (run + 1) % 20 == 0 or run == 0:
-                _log(f"  Run {run+1}/{N_RUNS}  best={best_cost:.4f}")
+                no_improve_runs = 0
+            else:
+                no_improve_runs += 1
+            _log(f"  Run {run+1}/{N_RUNS}  best={best_cost:.4f}")
+            if no_improve_runs >= 3 and run + 1 < N_RUNS:
+                _log(
+                    f"  Stopping early after {run+1} run(s): no improvement "
+                    "in the last 3 runs"
+                )
+                break
 
         ordered = best_order
         _log(f"Best cost: {best_cost:.4f}")
