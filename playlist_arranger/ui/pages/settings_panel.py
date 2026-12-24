@@ -97,14 +97,13 @@ def build_settings_dialog():
                     label="N_RUNS", value=s.sa_n_runs, min=10, max=500,
                 ).classes("w-32")
                 sa_T_start = ui.number(
-                    label="T_start", value=s.sa_T_start, min=0.1, max=10.0, step=0.1,
-                ).classes("w-32")
+                    label="T_start (auto)", value=s.sa_T_start,
+                ).classes("w-32").props("disable")
                 sa_T_end = ui.number(
-                    label="T_end", value=s.sa_T_end, min=1e-8, max=1e-2, step=1e-4,
-                    format="%.0e",
-                ).classes("w-40")
+                    label="T_end (auto)", value=s.sa_T_end,
+                ).classes("w-40").props("disable")
 
-            ui.label("Weights (relative — NOT auto-normalized)").classes("text-md font-bold mt-4 mb-2")
+            ui.label("Weights (relative shares — normalized automatically)").classes("text-md font-bold mt-4 mb-2")
             with ui.row().classes("w-full gap-4"):
                 w_mood = ui.number(
                     label="Mood", value=s.w_mood, min=0.0, max=1.0, step=0.05,
@@ -240,32 +239,12 @@ def build_settings_dialog():
             # Reload DB connection with new path
             _reload_db()
 
-            # Check whether sorting weights changed → invalidate cached distance matrices
+            # Keep legacy helpers in sync, but sorting takes these values
+            # explicitly. Component-score caches recombine on every read,
+            # so changing weights never requires clearing them.
             import playlist_arranger.config as _cfg
-            _weight_fields = [
-                "w_mood", "w_bpm", "w_transition", "w_key", "w_energy",
-                "w_texture", "w_freq_balance",
-            ]
-            _weights_changed = any(
-                getattr(s_new, f) != getattr(_cfg, f.upper() if f.startswith("w_") else f, getattr(_cfg, f, None))
-                for f in _weight_fields
-            )
-            _weights_changed = _weights_changed or (
-                s_new.artist_penalty != _cfg.ARTIST_PENALTY
-                or s_new.album_penalty != _cfg.ALBUM_PENALTY
-            )
-
-            # Sync weights & penalties into config module (single source of truth)
             _cfg.sync_weights_from_settings(s_new)
-
-            if _weights_changed:
-                # Weights changed — cached distance matrices are now stale
-                # and must be rebuilt on next playlist selection.
-                from playlist_arranger.sorting.distance import _SORTING_CACHE
-                _SORTING_CACHE.clear()
-                ui.notify("Settings saved! (distance cache cleared)", type="positive")
-            else:
-                ui.notify("Settings saved!", type="positive")
+            ui.notify("Settings saved!", type="positive")
 
         ui.button("Save Settings", on_click=do_save, color="green").classes("mt-4")
 

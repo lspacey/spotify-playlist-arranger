@@ -12,6 +12,7 @@ as the SA solver (``solver.py``), so results are consistent with what
 import logging
 
 from playlist_arranger.sorting.distance import (
+    ScoringConfig,
     _track_distance,
     _load_embedding,
 )
@@ -24,7 +25,8 @@ logger = logging.getLogger(__name__)
 # ── Distance helper ──────────────────────────────────────────────────────────
 
 def _build_distance_fn(db_dict, embeddings_by_id,
-                       texture_scales, flat_scale, transition_scale):
+                       texture_scales, flat_scale, transition_scale,
+                       scoring_config=None):
     """Return a callable ``dist(tid_a: str, tid_b: str) -> float``.
 
     Uses the SAME ``_track_distance`` function and calibration parameters
@@ -42,6 +44,7 @@ def _build_distance_fn(db_dict, embeddings_by_id,
             texture_scales=texture_scales,
             flat_scale=flat_scale,
             transition_scale=transition_scale,
+            config=scoring_config,
         )
     return _dist
 
@@ -115,6 +118,7 @@ def insert_last_n_tracks(
     n: int,
     db_dict: dict,
     stats_cache,
+    scoring_config=None,
 ) -> tuple[list[dict], float]:
     """Greedy sequential insertion of the last N tracks into the base order.
 
@@ -151,25 +155,8 @@ def insert_last_n_tracks(
             "re-run 'Analyze Statistics'."
         )
 
-    # ── Save & apply cached weights / penalties (same pattern as solver) ──
-    _saved_weights = dict(_cfg.WEIGHTS)
-    _saved_artist_penalty = _cfg.ARTIST_PENALTY
-    _saved_album_penalty = _cfg.ALBUM_PENALTY
-    _saved_duration_tolerance = _cfg.DURATION_TOLERANCE
-
-    cached_weights = stats_cache.weights_used
-    if cached_weights:
-        for k in ("mood", "bpm", "transition", "key", "energy", "texture", "freq_balance"):
-            if k in cached_weights:
-                _cfg.WEIGHTS[k] = cached_weights[k]
-
-    cached_params = stats_cache.penalties_and_sa_params if stats_cache.penalties_and_sa_params else {}
-    if cached_params:
-        for key, attr_name in [("artist_penalty", "ARTIST_PENALTY"),
-                               ("album_penalty", "ALBUM_PENALTY"),
-                               ("duration_tolerance", "DURATION_TOLERANCE")]:
-            if key in cached_params:
-                setattr(_cfg, attr_name, cached_params[key])
+    if scoring_config is None:
+        scoring_config = ScoringConfig.from_settings(_cfg.load_settings())
 
     try:
         # ── Extract calibration scales from stats_cache ────────────────────
@@ -201,6 +188,7 @@ def insert_last_n_tracks(
             texture_scales=texture_scales,
             flat_scale=flat_scale,
             transition_scale=transition_scale,
+            scoring_config=scoring_config,
         )
 
         total_n = len(playlist_tracks)
@@ -278,9 +266,5 @@ def insert_last_n_tracks(
         return result_tracks, final_total
 
     finally:
-        # ── Restore global weights/penalties ──────────────────────────────
-        _cfg.WEIGHTS.clear()
-        _cfg.WEIGHTS.update(_saved_weights)
-        _cfg.ARTIST_PENALTY = _saved_artist_penalty
-        _cfg.ALBUM_PENALTY = _saved_album_penalty
-        _cfg.DURATION_TOLERANCE = _saved_duration_tolerance
+        # Scoring is explicit; no process-global settings need restoring.
+        pass

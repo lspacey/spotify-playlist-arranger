@@ -9,13 +9,18 @@ import random
 import copy
 import logging
 
+import numpy as np
+
 from playlist_arranger.sorting.distance import (
+    ScoringConfig,
+    ScoringModel,
     _load_embedding,
-    _build_distance_matrix,
     _SORTING_CACHE,
     _compute_distance_stats,
     _dump_distance_csv,
     _render_distance_histogram,
+    build_scoring_model,
+    scoring_input_identity,
 )
 from playlist_arranger.sorting.anchors import _load_anchors_file
 
@@ -23,6 +28,12 @@ logger = logging.getLogger(__name__)
 
 # ── Shared state for diagnostics (read by UI after solver returns) ───────────
 _LAST_DISTANCE_HISTOGRAM_PATH: str | None = None
+_LAST_SCORING_DIAGNOSTICS: dict | None = None
+
+
+def get_last_scoring_diagnostics() -> dict | None:
+    """Per-component sensitivity for the most recent completed sort."""
+    return _LAST_SCORING_DIAGNOSTICS
 
 
 def _update_last_histogram_path(path: str | None) -> None:
@@ -145,7 +156,7 @@ def _nearest_neighbor_init(free_ids: list, start: int, D) -> list:
     return path
 
 
-def _solve_atsp_with_anchors(
+def _solve_atsp_with_anchors_legacy(
     all_ids, anchors, slots, D, iterations=None, T_start=1.0, T_end=1e-4
 ):
     """Simulated annealing ATSP solver that respects anchor constraints."""
@@ -301,9 +312,207 @@ def _solve_atsp_with_anchors(
     return build_order()
 
 
+def _affected_delta(order, new_order, lo, hi, D):
+    """Delta over the contiguous edge span that a local move can change."""
+    lo = max(0, lo)
+    hi = min(len(order) - 2, hi)
+    if lo > hi:
+        return 0.0
+    old = sum(D[order[k], order[k + 1]] for k in range(lo, hi + 1))
+    new = sum(D[new_order[k], new_order[k + 1]] for k in range(lo, hi + 1))
+    return new - old
+
+
+def _insertion_delta(order, src, dst, D):
+    """Cost change of moving order[src] to final index dst."""
+    new = list(order)
+    item = new.pop(src)
+    new.insert(dst, item)
+    lo = min(src, dst) - 1
+    hi = max(src, dst) + 1
+    return _affected_delta(order, new, lo, hi, D)
+
+
+def _swap_delta(order, i, j, D):
+    """Cost change of swapping two positions in a directed path."""
+    new = list(order)
+    new[i], new[j] = new[j], new[i]
+    return _affected_delta(order, new, min(i, j) - 1, max(i, j) + 1, D)
+
+
+def _auto_temperatures(D):
+    """Choose annealing temperatures from the actual score differences."""
+    off = D[~np.eye(D.shape[0], dtype=bool)]
+    scale = float(np.std(off)) if off.size else 0.0
+    if scale < 1e-7:
+        mean = float(np.mean(off)) if off.size else 0.0
+        scale = max(mean * 0.05, 1e-4)
+    t_start = max(scale / math.log(2.0), 1e-5)
+    t_end = max(t_start * 1e-3, 1e-9)
+    return t_start, t_end
+
+
+def _solve_atsp_with_anchors(
+    all_ids, anchors, slots, D, iterations=None, T_start=None, T_end=None,
+    stagnation_limit=None,
+):
+    """Annealing over canonical slot contents with directed local moves.
+
+    Anchors stay in their given order. Reversals, insertions and swaps operate
+    within a slot; relocations may move a free track between open slots.
+    """
+    all_ids = list(all_ids)
+    n = len(all_ids)
+    if n <= 1:
+        return all_ids
+
+    anchors = list(anchors)
+    free_ids = [x for x in all_ids if x not in set(anchors)]
+    if iterations is None:
+        iterations = max(n * 500, 5000)
+    if stagnation_limit is None:
+        stagnation_limit = max(500, n * 50)
+
+    if not anchors:
+        slots = [True]
+    n_slots = len(anchors) + 1
+    slot_open = (list(slots) + [False] * n_slots)[:n_slots]
+    open_slots = [i for i, value in enumerate(slot_open) if value]
+    if not open_slots:
+        return [x for x in all_ids if x in set(anchors)]
+
+    shuffled = list(free_ids)
+    random.shuffle(shuffled)
+    slot_contents = [[] for _ in range(n_slots)]
+    if anchors:
+        for idx, tid in enumerate(shuffled):
+            slot_contents[open_slots[idx % len(open_slots)]].append(tid)
+    else:
+        slot_contents[open_slots[0]] = shuffled
+
+    for si in open_slots:
+        contents = slot_contents[si]
+        if len(contents) < 2:
+            continue
+        if random.random() < 0.5:
+            start = anchors[si - 1] if si > 0 else contents[0]
+            slot_contents[si] = _nearest_neighbor_init(contents, start, D)
+        else:
+            random.shuffle(contents)
+
+    def build_order():
+        result = []
+        for si in range(n_slots):
+            result.extend(slot_contents[si])
+            if si < len(anchors):
+                result.append(anchors[si])
+        return result
+
+    order = build_order()
+    current_cost = _path_cost(order, D)
+    best_cost = current_cost
+    best_slots = copy.deepcopy(slot_contents)
+
+    auto_start, auto_end = _auto_temperatures(D)
+    T = float(T_start) if T_start is not None else auto_start
+    end_T = float(T_end) if T_end is not None else auto_end
+    cooling = (end_T / T) ** (1.0 / max(iterations, 1))
+
+    no_improve = 0
+    for it in range(iterations):
+        proposal = random.random()
+        candidate = None
+        new_order = None
+        delta = 0.0
+
+        if len(open_slots) >= 2 and proposal >= 0.85:
+            si = random.choice(open_slots)
+            if not slot_contents[si]:
+                T *= cooling
+                continue
+            sj = random.choice([s for s in open_slots if s != si])
+            idx = random.randrange(len(slot_contents[si]))
+            tid = slot_contents[si][idx]
+            ins = random.randrange(len(slot_contents[sj]) + 1)
+            delta, new_order = _inter_slot_move_delta(
+                si, idx, sj, ins, tid, order, D, slot_contents, anchors,
+            )
+            candidate = copy.deepcopy(slot_contents)
+            candidate[si].pop(idx)
+            candidate[sj].insert(ins, tid)
+        else:
+            movable = [s for s in open_slots if len(slot_contents[s]) >= 2]
+            if not movable:
+                T *= cooling
+                continue
+            si = random.choice(movable)
+            sl = slot_contents[si]
+            start = sum(len(slot_contents[k]) + (1 if k < len(anchors) else 0)
+                        for k in range(si))
+            candidate = copy.deepcopy(slot_contents)
+            csl = candidate[si]
+
+            if proposal < 0.35:
+                i, j = sorted(random.sample(range(len(sl)), 2))
+                delta = _reversal_delta(order, start + i, start + j, D)
+                csl[i:j + 1] = csl[i:j + 1][::-1]
+            elif proposal < 0.665:
+                i, j = random.sample(range(len(sl)), 2)
+                delta = _insertion_delta(order, start + i, start + j, D)
+                item = csl.pop(i)
+                csl.insert(j, item)
+            else:
+                i, j = random.sample(range(len(sl)), 2)
+                delta = _swap_delta(order, start + i, start + j, D)
+                csl[i], csl[j] = csl[j], csl[i]
+
+            new_order = build_order_from(candidate, anchors)
+
+        if delta < 0 or random.random() < math.exp(-min(delta / T, 700)):
+            slot_contents = candidate
+            order = new_order
+            current_cost += delta
+            if current_cost < best_cost:
+                best_cost = current_cost
+                best_slots = copy.deepcopy(slot_contents)
+                no_improve = 0
+            else:
+                no_improve += 1
+        else:
+            no_improve += 1
+
+        T *= cooling
+
+        if it and it % 1000 == 0:
+            full = _path_cost(order, D)
+            if abs(full - current_cost) > 1e-6 * (abs(full) + 1.0):
+                current_cost = full
+                order = build_order()
+                if full < best_cost:
+                    best_cost = full
+                    best_slots = copy.deepcopy(slot_contents)
+                    no_improve = 0
+
+        if no_improve >= stagnation_limit and T <= end_T * 10.0:
+            break
+
+    slot_contents[:] = best_slots
+    return build_order()
+
+
+def build_order_from(slot_contents, anchors):
+    result = []
+    for si, contents in enumerate(slot_contents):
+        result.extend(contents)
+        if si < len(anchors):
+            result.append(anchors[si])
+    return result
+
+
 def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
                        progress_cb=None, settings=None,
-                       stats_cache=None, snapshot_id=None):
+                       stats_cache=None, snapshot_id=None,
+                       scoring_config=None):
     """
     Run SA sorting, return (ordered_descs, cost) tuple.
     Pure logic — no UI/no console.
@@ -340,6 +549,9 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
         if progress_cb:
             progress_cb(msg)
 
+    global _LAST_SCORING_DIAGNOSTICS
+    _LAST_SCORING_DIAGNOSTICS = None
+
     # ── Validate stats cache ──────────────────────────────────────────────
     if stats_cache is None:
         raise RuntimeError(
@@ -368,47 +580,12 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
         f"onset_scale={onset_scale:.2f}, flat_scale={flat_scale:.4f}"
     )
 
-    # ── Apply cached weights and penalties (user-tuned from stats UI) ─────
-    import playlist_arranger.config as _cfg_mod
-    # Snapshot originals so we can restore on failure — prevents
-    # cross-playlist leakage if sorting playlist A raises an
-    # exception after mutating the shared globals.
-    _saved_weights = dict(_cfg_mod.WEIGHTS)
-    _saved_artist_penalty = _cfg_mod.ARTIST_PENALTY
-    _saved_album_penalty = _cfg_mod.ALBUM_PENALTY
-    _saved_duration_tolerance = _cfg_mod.DURATION_TOLERANCE
-
-    cached_weights = stats_cache.weights_used
-    if cached_weights:
-        for k in ("mood", "bpm", "transition", "key", "energy", "texture", "freq_balance"):
-            if k in cached_weights:
-                _cfg_mod.WEIGHTS[k] = cached_weights[k]
-        _log(f"Applied cached user-tuned weights: {dict(_cfg_mod.WEIGHTS)}")
-    else:
-        # Fallback to config defaults — sync from settings
-        _cfg_mod.sync_weights_from_settings(settings)
-
-    # ── Apply cached penalties (artist, album, duration_tolerance) ──────
-    cached_params = stats_cache.penalties_and_sa_params if stats_cache.penalties_and_sa_params else {}
-    if cached_params:
-        for key, attr_name in [("artist_penalty", "ARTIST_PENALTY"),
-                               ("album_penalty", "ALBUM_PENALTY"),
-                               ("duration_tolerance", "DURATION_TOLERANCE")]:
-            if key in cached_params:
-                setattr(_cfg_mod, attr_name, cached_params[key])
-        _log(f"Applied cached penalties: artist={_cfg_mod.ARTIST_PENALTY:.3f}, "
-             f"album={_cfg_mod.ALBUM_PENALTY:.3f}, "
-             f"duration_tolerance={_cfg_mod.DURATION_TOLERANCE:.3f}")
-
-    # ── Apply cached SA params to the local settings copy ──────────────
-    # (settings is a local object — no global mutation, no leak risk)
-    if cached_params:
-        for key, attr_name in [("iterations_multiplier", "sa_iterations_multiplier"),
-                               ("n_runs", "sa_n_runs"),
-                               ("T_start", "sa_T_start"),
-                               ("T_end", "sa_T_end")]:
-            if key in cached_params:
-                setattr(settings, attr_name, cached_params[key])
+    if scoring_config is None:
+        scoring_config = ScoringConfig.from_settings(settings)
+    _log(
+        "Effective weights (similarity shares): "
+        + ", ".join(f"{k}={v:.3f}" for k, v in scoring_config.resolved_weights().items())
+    )
 
     try:
         plan = _load_anchors_file(pl_id)
@@ -506,33 +683,31 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
 
         n_total = len(all_tracks)
 
-        # ── Build distance matrix with per-playlist calibration ───────────
-        # Scales already loaded from stats cache above — do NOT re-calibrate.
-        texture_scales = (dyn_scale, onset_scale)
-        # Include flat_scale in cache key so flatness calibration change invalidates
-        scale_key = (round(dyn_scale, 3), round(onset_scale, 3), round(flat_scale, 6))
-        cache_key = (tuple(track_ids), scale_key)
-
+        # ── Reuse weight-independent component scores ─────────────────────
+        identity = scoring_input_identity(
+            all_tracks, embeddings,
+            dyn_scale=dyn_scale, onset_scale=onset_scale,
+            flat_scale=flat_scale, transition_scale=transition_scale,
+        )
         cached = _SORTING_CACHE.get(pl_id)
-        if cached and cached.get("track_ids") == cache_key:
-            D = cached["D"]
-            _log(f"Using cached distance matrix ({n_total}×{n_total})")
+        if cached and cached.get("identity") == identity:
+            model = ScoringModel(cached["components"], scoring_config)
+            _log(f"Using cached component scores ({n_total}×{n_total})")
         else:
             _log(
-                f"Building distance matrix for {n_total} tracks ({n_total*n_total} pairs)..."
+                f"Building component scores for {n_total} tracks "
+                f"({n_total*n_total} pairs)..."
             )
-            D = _build_distance_matrix(
-                list(range(n_total)), all_tracks, embeddings,
-                texture_scales=texture_scales,
-                flat_scale=flat_scale,
-                transition_scale=transition_scale,
+            model = build_scoring_model(
+                all_tracks, embeddings, scoring_config,
+                dyn_scale=dyn_scale, onset_scale=onset_scale,
+                flat_scale=flat_scale, transition_scale=transition_scale,
             )
             _SORTING_CACHE[pl_id] = {
-                "D": D,
-                "track_ids": cache_key,
-                "all_tracks": all_tracks,
-                "embeddings": embeddings,
+                "identity": identity,
+                "components": model.components,
             }
+        D = model.D
         _log(
             f"Calibration applied: dyn_scale={dyn_scale:.2f}, "
             f"onset_scale={onset_scale:.2f}, flat_scale={flat_scale:.4f}"
@@ -545,6 +720,12 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
             f"mean={stats['mean']:.2f} std={stats['std']:.2f} CV={stats['cv']:.2f} "
             f"(n={stats['n']})"
         )
+        for name, info in model.diagnostics().items():
+            _log(
+                f"Component {name}: weight={info['weight']:.3f} "
+                f"coverage={info['coverage']:.0%} spread={info['spread']:.3f} "
+                f"clipped={info['clipped']:.0%}"
+            )
 
         track_names = [
             all_tracks[i].get("name", "?") if i < len(all_tracks) else "?"
@@ -561,15 +742,15 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
         all_indices = list(range(len(all_tracks)))
         iters = max(n_total * settings.sa_iterations_multiplier, 5000)
         N_RUNS = settings.sa_n_runs
-        T_start = settings.sa_T_start
-        T_end = settings.sa_T_end
 
-        _log(f"SA: {N_RUNS} runs × {iters} iterations (T={T_start}→{T_end})")
+        _log(
+            f"SA: up to {N_RUNS} runs × {iters} proposals, "
+            "temperatures calibrated from current distances"
+        )
         best_order, best_cost = None, float("inf")
         for run in range(N_RUNS):
             candidate = _solve_atsp_with_anchors(
-                all_indices, anchors_idx, slots, D,
-                iterations=iters, T_start=T_start, T_end=T_end,
+                all_indices, anchors_idx, slots, D, iterations=iters,
             )
             cost = _path_cost(candidate, D)
             if cost < best_cost:
@@ -579,6 +760,12 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
 
         ordered = best_order
         _log(f"Best cost: {best_cost:.4f}")
+        _LAST_SCORING_DIAGNOSTICS = model.diagnostics(ordered)
+        for name, info in _LAST_SCORING_DIAGNOSTICS.items():
+            _log(
+                f"Route contribution {name}: {info['contribution']:.3f} "
+                f"(share={info['weight']:.3f}, spread={info['spread']:.3f})"
+            )
 
         # Build ordered list
         ordered_descs = []
@@ -603,11 +790,7 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
 
         return ordered_descs, float(best_cost)
     finally:
-        # Restore global WEIGHTS and PENALTIES to pre-sort state so a
-        # failure in playlist A's sort doesn't leak A's tuned values into
-        # playlist B's distance computation.
-        _cfg_mod.WEIGHTS.clear()
-        _cfg_mod.WEIGHTS.update(_saved_weights)
-        _cfg_mod.ARTIST_PENALTY = _saved_artist_penalty
-        _cfg_mod.ALBUM_PENALTY = _saved_album_penalty
-        _cfg_mod.DURATION_TOLERANCE = _saved_duration_tolerance
+        # Scoring no longer installs values in module globals, so there is
+        # nothing to restore here. Kept as a structural guard for future
+        # resource cleanup in this long-running sort routine.
+        pass

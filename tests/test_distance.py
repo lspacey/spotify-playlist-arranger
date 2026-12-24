@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from playlist_arranger.sorting.distance import (
+    ScoringConfig,
     _track_distance, WEIGHTS, _SORTING_CACHE,
     _compute_distance_stats, _dump_distance_csv,
 )
@@ -66,8 +67,11 @@ def test_d_freq_balance_orthogonal():
     fb = {"bass": 0.0, "mid": 1.0, "high": 0.0}
     ta = {"features": fa, "end_seg": fa}
     tb = {"features": fb, "start_seg": fb}
-    d = _track_distance(ta, tb, None, None)
-    assert d > 0.40, f"Expected d > 0.40 with orthogonal freq vectors, got {d}"
+    d = _track_distance(
+        ta, tb, None, None,
+        config=ScoringConfig(weights={"freq_balance": 1}),
+    )
+    assert d == pytest.approx(1.0)
 
 
 def test_settings_missing_new_weights_falls_back():
@@ -137,18 +141,11 @@ def test_track_distance_includes_texture_and_freq_balance():
         "harm_ratio": 0.0, "flatness": 1.0, "dynamic_range": 0.0, "onset_str": 0.0,
         "bass": 0.0, "mid": 1.0, "high": 0.0,
     }}
-    orig = dict(WEIGHTS)
-    try:
-        for k in WEIGHTS:
-            WEIGHTS[k] = 0.0
-        WEIGHTS["texture"] = 1.0
-        WEIGHTS["freq_balance"] = 1.0
-        d = _track_distance(ta, tb, None, None)
-        assert d == 1.3, (
-            f"Expected distance capped at 1.3 (1.0 + ALBUM_PENALTY=0.3), got {d}"
-        )
-    finally:
-        WEIGHTS.update(orig)
+    d = _track_distance(
+        ta, tb, None, None,
+        config=ScoringConfig(weights={"texture": 1, "freq_balance": 1}),
+    )
+    assert d == pytest.approx(1.0)
 
 
 def test_todo_comment_near_normalization_constants():

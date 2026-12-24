@@ -185,10 +185,9 @@ CAMELOT_TO_IDX = {
 }
 
 # ─── Sorting weights ──────────────────────────────────────────────────────────
-# NOTE: Weights are RELATIVE multipliers, NOT required to sum to 1.0.
-# The final distance is an unnormalized weighted sum of individual components.
-# Adding new components (e.g. texture, freq_balance) does NOT require
-# rebalancing existing weights — just add them additively.
+# Weights are relative shares and are normalized by their total before use.
+# Scaling every weight leaves the objective unchanged; all-zero disables
+# similarity scoring (explicit penalties still apply).
 WEIGHTS = {
     "mood": 0.35,
     "bpm": 0.15,
@@ -210,8 +209,8 @@ def sync_weights_from_settings(s: "Settings") -> None:
     module reference ``_cfg.WEIGHTS``, ``_cfg.ARTIST_PENALTY``, etc.) always
     sees the current user-configured values rather than the Python defaults.
 
-    Invalidation of ``_SORTING_CACHE`` is the caller's responsibility (see
-    ``settings_panel.py`` for the save-path invalidation logic).
+    Sorting no longer depends on these globals; it receives a ScoringConfig
+    explicitly. This sync remains for compatibility with older helpers.
     """
     WEIGHTS["mood"] = s.w_mood
     WEIGHTS["bpm"] = s.w_bpm

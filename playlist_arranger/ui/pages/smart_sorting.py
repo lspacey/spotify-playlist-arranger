@@ -476,26 +476,30 @@ def _update_logs_summary(*, weights: dict[str, float] | None = None) -> None:
         f"Penalties: artist={params.get('artist_penalty', 0):.3f}, "
         f"album={params.get('album_penalty', 0):.3f}, "
         f"duration_tolerance={params.get('duration_tolerance', 0):.3f}",
-        f"SA: iterations_multiplier={params.get('iterations_multiplier', 0)}, "
-        f"n_runs={params.get('n_runs', 0)}, T_start={params.get('T_start', 0):.4g}, "
-        f"T_end={params.get('T_end', 0):.4g}",
+        f"SA: budget={params.get('iterations_multiplier', 0)}×n, "
+        f"runs={params.get('n_runs', 0)}; temperatures calibrated per matrix",
     ]
+    from playlist_arranger.sorting.solver import get_last_scoring_diagnostics
+    diagnostics = get_last_scoring_diagnostics()
+    if diagnostics:
+        summary_lines.append("Last sort components: " + "; ".join(
+            f"{name} w={info['weight']:.2f} cover={info['coverage']:.0%} "
+            f"spread={info['spread']:.2f} used={info['contribution']:.2f}"
+            for name, info in diagnostics.items()
+        ))
     _logs_summary.set_text("\n".join(summary_lines))
 
 
 # ── Analyze Statistics async handler ─────────────────────────────────────────
 
 def _build_weights_from_sliders_or_cache() -> dict[str, float]:
-    """Return current weights: slider values if sliders exist, else cache, else settings.json defaults.
+    """Return the weights currently in effect.
 
-    This is the SINGLE source of truth for "what weights are currently in effect"
-    — used by summary line rendering (B.2) and analysis initialization (B.3).
+    Sliders are live edits; otherwise settings are authoritative. A stats
+    snapshot records what an analysis used and is never an input to sorting.
     """
     if _weight_sliders:
         return {cn: float(slider.value) for cn, slider in _weight_sliders.items()}
-
-    if _stats_result is not None and _stats_result.weights_used:
-        return dict(_stats_result.weights_used)
 
     s = load_settings()
     return {
@@ -508,12 +512,9 @@ def _build_weights_from_sliders_or_cache() -> dict[str, float]:
 def _build_penalties_and_sa_from_cache_or_settings() -> dict:
     """Return penalties and SA params from cache if available, else settings.json.
 
-    Cache precedence rule (same as weights): if a saved stats cache exists
-    with cached params, use those. Otherwise fall back to settings.json.
+    Current settings are authoritative; a stats snapshot only records
+    what an analysis used.
     """
-    if _stats_result is not None and hasattr(_stats_result, "penalties_and_sa_params") and _stats_result.penalties_and_sa_params:
-        return dict(_stats_result.penalties_and_sa_params)
-
     s = load_settings()
     return {
         "artist_penalty": s.artist_penalty,
@@ -786,7 +787,7 @@ def _render_full_stats_panel():
                 # SA params column
                 with ui.column().classes("gap-1"):
                     ui.label("Simulated Annealing").classes("text-sm font-bold")
-                    for key in ["iterations_multiplier", "n_runs", "T_start", "T_end"]:
+                    for key in ["iterations_multiplier", "n_runs"]:
                         init_val = float(_penalty_params.get(key, 0))
                         if key == "T_end":
                             step, fmt, vmin, vmax = 1e-4, "%.0e", 1e-8, 1e-2
@@ -1038,6 +1039,14 @@ async def _on_start_sorting():
             break
 
     from playlist_arranger.sorting.solver import _run_smart_sorting
+    from playlist_arranger.sorting.distance import ScoringConfig
+
+    scoring_config = ScoringConfig(
+        weights=_build_weights_from_sliders_or_cache(),
+        artist_penalty=float(s.artist_penalty),
+        album_penalty=float(s.album_penalty),
+        duration_tolerance=float(s.duration_tolerance),
+    )
 
     try:
         ordered_descs, best_cost = await asyncio.to_thread(
@@ -1050,6 +1059,7 @@ async def _on_start_sorting():
             settings=s,
             stats_cache=_stats_result,
             snapshot_id=_current_snapshot_id,
+            scoring_config=scoring_config,
         )
     except Exception as exc:
         logger.exception("Solver failed")
@@ -1061,6 +1071,7 @@ async def _on_start_sorting():
 
     _restore_ui_after_sorting(failure=False)
     _drain_log_queue()
+    _update_logs_summary()
 
     # Show distance histogram inline
     from playlist_arranger.sorting.solver import get_last_histogram_path
@@ -1154,6 +1165,14 @@ async def _on_insert_last_n():
         return
 
     from playlist_arranger.sorting.insert import insert_last_n_tracks
+    from playlist_arranger.sorting.distance import ScoringConfig
+    s_insert = load_settings()
+    insert_config = ScoringConfig(
+        weights=_build_weights_from_sliders_or_cache(),
+        artist_penalty=float(s_insert.artist_penalty),
+        album_penalty=float(s_insert.album_penalty),
+        duration_tolerance=float(s_insert.duration_tolerance),
+    )
 
     try:
         result_tracks, total_cost = await asyncio.to_thread(
@@ -1162,6 +1181,7 @@ async def _on_insert_last_n():
             n,
             db_dict,
             _stats_result,
+            scoring_config=insert_config,
         )
     except Exception as exc:
         logger.exception("Insert N last tracks failed")

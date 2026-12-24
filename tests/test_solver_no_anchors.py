@@ -239,14 +239,14 @@ def test_stats_cache_weights_actually_affect_distance_matrix():
             snapshot_id="snap1",
         )
 
-    assert any("Applied cached user-tuned weights" in l for l in logs_A), (
-        f"Solver did not log weight application: {logs_A}"
+    assert any("Effective weights (similarity shares)" in l for l in logs_A), (
+        f"Solver did not report effective weights: {logs_A}"
     )
-    assert any("'mood': 0.95" in l for l in logs_A), (
-        f"Weight log does not contain mood=0.95: {logs_A}"
+    assert not any("mood=0.95" in l for l in logs_A), (
+        f"Stats snapshot weights must not override current settings: {logs_A}"
     )
-    assert any("'bpm': 0.01" in l for l in logs_A), (
-        f"Weight log does not contain bpm=0.01: {logs_A}"
+    assert not any("bpm=0.01" in l for l in logs_A), (
+        f"Stats snapshot weights must not leak into the effective weights: {logs_A}"
     )
 
 
@@ -273,7 +273,7 @@ def test_weights_global_not_leaked_on_exception():
         "key": 0.99, "energy": 0.99, "texture": 0.99, "freq_balance": 0.99,
     }
 
-    with patch("playlist_arranger.sorting.solver._build_distance_matrix",
+    with patch("playlist_arranger.sorting.solver.build_scoring_model",
                side_effect=RuntimeError("injected failure")), \
          patch("playlist_arranger.sorting.solver._load_anchors_file",
                return_value=None), \
@@ -330,7 +330,7 @@ def test_penalties_global_not_leaked_on_exception():
         "T_end": 0.0001,
     }
 
-    with patch("playlist_arranger.sorting.solver._build_distance_matrix",
+    with patch("playlist_arranger.sorting.solver.build_scoring_model",
                side_effect=RuntimeError("injected failure")), \
          patch("playlist_arranger.sorting.solver._load_anchors_file",
                return_value=None), \
