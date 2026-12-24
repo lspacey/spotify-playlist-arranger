@@ -525,7 +525,7 @@ def _candidate_descent(order, cost, D, cands, budget, anchors_set,
         anchor_pos = ([pos[a] for a in anchor_ids]
                       if anchors_set else [])
 
-        for length in (1, 2, 3):
+        for length in (1, 2, 3, 4, 5):
             if length > n:
                 continue
             for i in range(n - length + 1):
@@ -604,8 +604,8 @@ def _perturb_order(order, rng, anchors_set, slot_open):
     if n < 2:
         return list(order)
     p = list(order)
-    max_kicks = max(2, min(n, 2 + n // 10))
-    kicks = rng.randint(2, max_kicks)
+    max_kicks = max(2, min(5, n - 1))
+    kicks = rng.randint(1, max_kicks)
 
     for _ in range(kicks):
         if not anchors_set:
@@ -655,15 +655,19 @@ def _perturb_order(order, rng, anchors_set, slot_open):
 
 def _solve_atsp_with_anchors(
     all_ids, anchors, slots, D, iterations=None, T_start=None, T_end=None,
-    stagnation_limit=None,
+    stagnation_limit=None, on_improvement=None,
 ):
     """Directed ATSP path solver with anchor/slot constraints.
 
     Uses nearest-neighbour construction followed by candidate-guided
-    first-improvement local search (block relocations of length 1-3 and
-    swaps) with iterated-local-search kicks.  ``T_start``/``T_end`` and
-    ``stagnation_limit`` are accepted for backward compatibility; the search
-    is convergence/budget driven instead of temperature driven.
+    first-improvement local search (block relocations of length 1-5 and
+    swaps) with iterated-local-search kicks.  ``iterations`` controls the
+    number of ILS kicks; the first descent always runs to convergence.
+    ``T_start``/``T_end`` and ``stagnation_limit`` are accepted for backward
+    compatibility and are no longer used by the search.
+
+    ``on_improvement(kick, total_kicks, best_cost)`` is invoked whenever an
+    ILS kick beats the best cost so far.
     """
     all_ids = list(all_ids)
     n = len(all_ids)
@@ -717,21 +721,20 @@ def _solve_atsp_with_anchors(
     cands = _build_candidate_lists(all_ids, Dl, k)
     anchor_ids = list(anchors)
 
-    # Ensure small instances get enough evaluations to converge.
-    budget = max(int(iterations), 4 * n * n)
-    used_total = 0
-    order, cost, used = _candidate_descent(
-        order, cost, Dl, cands, budget, anchor_set,
+    # First descent always runs to a local optimum (never cut off mid-sweep).
+    order, cost, _ = _candidate_descent(
+        order, cost, Dl, cands, 10 ** 9, anchor_set,
         anchor_ids, slot_open,
     )
-    used_total += used
     if cost < best_cost - 1e-12:
         best_order, best_cost = order, cost
 
-    kicks = 0
-    max_kicks = max(20, n)
-    while used_total < budget and kicks < max_kicks:
-        kicks += 1
+    # ``iterations`` (old proposal count, default n*500) maps to a modest
+    # number of ILS kicks.  Each kick is a full perturbation + descent.
+    n_iters = max(1, int(iterations))
+    total_kicks = max(3, min(60, n_iters // max(1, n * 80)))
+
+    for kick in range(1, total_kicks + 1):
         if n <= 12 and not anchors and random.random() < 0.5:
             candidate_order = list(all_ids)
             random.shuffle(candidate_order)
@@ -740,15 +743,14 @@ def _solve_atsp_with_anchors(
                 best_order, random, anchor_set, slot_open,
             )
         candidate_cost = _path_cost_fast(candidate_order, Dl)
-        new_order, new_cost, used = _candidate_descent(
+        new_order, new_cost, _ = _candidate_descent(
             candidate_order, candidate_cost, Dl, cands,
-            budget - used_total, anchor_set, anchor_ids, slot_open,
+            10 ** 9, anchor_set, anchor_ids, slot_open,
         )
-        used_total += used
         if new_cost < best_cost - 1e-12:
             best_order, best_cost = new_order, new_cost
-        if used == 0:
-            break
+            if on_improvement is not None:
+                on_improvement(kick, total_kicks, best_cost)
 
     return best_order
 
@@ -1003,8 +1005,15 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
         best_order, best_cost = None, float("inf")
         no_improve_runs = 0
         for run in range(N_RUNS):
+            def _on_improvement(kick, total_kicks, cost, _run=run):
+                _log(
+                    f"  Run {_run+1}/{N_RUNS} ILS kick {kick}/{total_kicks} "
+                    f"best={cost:.4f}"
+                )
+
             candidate = _solve_atsp_with_anchors(
                 all_indices, anchors_idx, slots, D, iterations=iters,
+                on_improvement=_on_improvement,
             )
             cost = _path_cost(candidate, D)
             if cost < best_cost - 1e-12:
