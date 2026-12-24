@@ -1,6 +1,7 @@
 """Audio capture via PyAudioWPatch (WASAPI loopback)."""
 
 import collections
+import logging
 import threading
 import numpy as np
 
@@ -25,6 +26,8 @@ except ImportError:
     except ImportError:
         _pa_mod = None
         AUDIO_BACKEND = "none"
+
+logger = logging.getLogger(__name__)
 
 # ─── Module-level state ──────────────────────────────────────────────────────
 actual_channels = 2
@@ -97,8 +100,54 @@ def _make_callback(channels):
     return callback
 
 
-def start_audio_capture(device_index=None):
-    """Start audio capture on given device (or first loopback)."""
+def _resolve_device(pa, device_index=None, device_name=None):
+    """Find the requested device in *pa*'s own (current) enumeration.
+
+    Device NAMES are authoritative.  PortAudio/PyAudioWPatch device indices are
+    only meaningful within a single enumeration session: the list is rebuilt
+    on Pa_Initialize and its order is not guaranteed stable when devices are
+    plugged/unplugged or PortAudio is re-initialised.  Resolving by name inside
+    the same ``PyAudio`` instance that opens the stream avoids opening a
+    different device than the one shown in the UI.
+
+    When *device_name* is supplied and no matching input device exists, returns
+    ``None`` — callers must NOT fall back to a different device (listening to
+    the wrong endpoint is exactly what produces silent "low signal" captures).
+    When only *device_index* is supplied, it is validated against the current
+    enumeration and ``None`` is returned if it is out of range or not an input.
+    """
+    count = pa.get_device_count()
+    if device_name:
+        for i in range(count):
+            try:
+                d = pa.get_device_info_by_index(i)
+            except Exception:
+                continue
+            if d.get("name") == device_name and d.get("maxInputChannels", 0) > 0:
+                return d
+        return None
+    if device_index is not None:
+        try:
+            d = pa.get_device_info_by_index(device_index)
+            if d.get("maxInputChannels", 0) > 0:
+                return d
+        except Exception:
+            pass
+    return None
+
+
+def start_audio_capture(device_index=None, device_name=None):
+    """Start audio capture on the requested device.
+
+    *device_name* (when given) is resolved against the fresh ``PyAudio``
+    enumeration and takes precedence over *device_index* so a stale/shifted
+    index can never silently select a different endpoint.  When neither is
+    given, the first loopback device is used (legacy default).
+
+    Returns ``(pa, stream, display_name)``.  When a requested device cannot be
+    resolved/opened, returns ``(None, None, "unavailable")`` instead of
+    silently opening a different device.
+    """
     global actual_channels, actual_sr, audio_deque, FULL_BUF_MAX
     global full_buf, start_buf, start_buf_done
     global current_device_index, current_device_name
@@ -113,16 +162,22 @@ def start_audio_capture(device_index=None):
 
     pa = _pa_mod.PyAudio()
     dev = None
+    requested = device_index is not None or bool(device_name)
 
-    if device_index is not None:
-        try:
-            d = pa.get_device_info_by_index(device_index)
-            if d.get("maxInputChannels", 0) > 0:
-                dev = d
-        except Exception:
-            pass
-
-    if dev is None:
+    if requested:
+        dev = _resolve_device(pa, device_index=device_index, device_name=device_name)
+        if dev is None:
+            logger.error(
+                "start_audio_capture: requested capture device not found "
+                "(index=%r name=%r) — refusing to open a different device",
+                device_index, device_name,
+            )
+            try:
+                pa.terminate()
+            except Exception:
+                pass
+            return None, None, "unavailable"
+    else:
         for i in range(pa.get_device_count()):
             d = pa.get_device_info_by_index(i)
             if d.get("isLoopbackDevice", False) and d.get("maxInputChannels", 0) > 0:
@@ -138,33 +193,56 @@ def start_audio_capture(device_index=None):
         audio_deque = collections.deque(
             maxlen=actual_sr * BUFFER_SECONDS * actual_channels
         )
-        stream = pa.open(
-            format=_pa_mod.paInt16,
-            channels=ch,
-            rate=sr,
-            input=True,
-            input_device_index=dev["index"],
-            frames_per_buffer=CHUNK,
-            stream_callback=_make_callback(actual_channels),
-        )
-        device_name = dev["name"][:60]
+        try:
+            stream = pa.open(
+                format=_pa_mod.paInt16,
+                channels=ch,
+                rate=sr,
+                input=True,
+                input_device_index=dev["index"],
+                frames_per_buffer=CHUNK,
+                stream_callback=_make_callback(actual_channels),
+            )
+        except Exception:
+            logger.exception(
+                "start_audio_capture: failed to open device index=%s name='%s'",
+                dev.get("index"), dev.get("name"),
+            )
+            try:
+                pa.terminate()
+            except Exception:
+                pass
+            return None, None, "unavailable"
+        device_name_display = dev["name"][:60]
+        actual_index = dev.get("index", device_index)
+        actual_full_name = dev["name"]
     else:
         actual_channels = 1
         audio_deque = collections.deque(maxlen=SAMPLE_RATE * BUFFER_SECONDS)
-        stream = pa.open(
-            format=_pa_mod.paInt16,
-            channels=1,
-            rate=SAMPLE_RATE,
-            input=True,
-            frames_per_buffer=CHUNK,
-            stream_callback=_make_callback(actual_channels),
-        )
-        device_name = "Default input (no loopback)"
+        try:
+            stream = pa.open(
+                format=_pa_mod.paInt16,
+                channels=1,
+                rate=SAMPLE_RATE,
+                input=True,
+                frames_per_buffer=CHUNK,
+                stream_callback=_make_callback(actual_channels),
+            )
+        except Exception:
+            logger.exception("start_audio_capture: failed to open default input")
+            try:
+                pa.terminate()
+            except Exception:
+                pass
+            return None, None, "unavailable"
+        device_name_display = "Default input (no loopback)"
+        actual_index = None
+        actual_full_name = device_name_display
 
-    current_device_index = device_index
-    current_device_name = device_name
+    current_device_index = actual_index
+    current_device_name = actual_full_name
     stream.start_stream()
-    return pa, stream, device_name
+    return pa, stream, device_name_display
 
 
 def stop_capture(pa, stream):

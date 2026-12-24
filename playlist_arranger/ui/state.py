@@ -31,7 +31,8 @@ spotify_product: str | None = None  # "premium" / "free" / "open" / None
 audio_capture_active: bool = False
 pa = None
 stream = None
-audio_capture_device_index: int | None = None  # selected audio input device
+audio_capture_device_index: int | None = None  # selected audio input device (last enumeration)
+audio_capture_device_name: str | None = None   # stable device identity (indices shift between enumerations)
 
 # ─── Settings ───────────────────────────────────────────────────────────────
 settings = None  # config.Settings instance, loaded lazily

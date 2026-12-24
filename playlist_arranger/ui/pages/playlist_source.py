@@ -403,8 +403,17 @@ def _log_analyze_started():
     import numpy as np
     from playlist_arranger.audio.features import _to_mono
 
-    index = _state.audio_capture_device_index
-    name = getattr(_cap, "current_device_name", None) or "?"
+    selected_index = _state.audio_capture_device_index
+    selected_name = _state.audio_capture_device_name
+    opened_index = getattr(_cap, "current_device_index", None)
+    opened_name = getattr(_cap, "current_device_name", None) or "?"
+
+    if selected_name and opened_name != "?" and opened_name != selected_name:
+        logger.warning(
+            "Now Playing: capture device MISMATCH — selected index=%s name=%r "
+            "but the open stream is on index=%s name='%s'",
+            selected_index, selected_name, opened_index, opened_name,
+        )
 
     rms_db = None
     try:
@@ -423,13 +432,15 @@ def _log_analyze_started():
 
     if rms_db is not None:
         logger.info(
-            "Now Playing: analysis started (capture device index=%s name='%s', rms_db=%.1f)",
-            index, name, rms_db,
+            "Now Playing: analysis started (capture device index=%s name='%s' "
+            "[selected index=%s name=%r], rms_db=%.1f)",
+            opened_index, opened_name, selected_index, selected_name, rms_db,
         )
     else:
         logger.info(
-            "Now Playing: analysis started (capture device index=%s name='%s')",
-            index, name,
+            "Now Playing: analysis started (capture device index=%s name='%s' "
+            "[selected index=%s name=%r])",
+            opened_index, opened_name, selected_index, selected_name,
         )
 
 
@@ -558,14 +569,21 @@ def _check_batch_capture_signal(duration_s: float = 5.0) -> bool:
         return True
     if rms_db < LOW_SIGNAL_RMS_DB_THRESHOLD:
         logger.warning(
-            "Batch: capture device is silent (rms_db=%.1f < %.1f) — stopping batch. "
-            "Select the loopback of the output device Spotify plays to.",
+            "Batch: capture device is silent (rms_db=%.1f < %.1f, device index=%s name='%s') "
+            "— stopping batch. Select the loopback of the output device Spotify plays to.",
             rms_db, LOW_SIGNAL_RMS_DB_THRESHOLD,
+            getattr(_cap, "current_device_index", None),
+            getattr(_cap, "current_device_name", None) or "?",
         )
         # UI work happens on the main thread via the pending-queue drain.
         _ba.push_pending_ui({"type": "batch_stop_silent_capture"})
         return False
-    logger.info("Batch: capture device level OK (rms_db=%.1f)", rms_db)
+    logger.info(
+        "Batch: capture device level OK (rms_db=%.1f, device index=%s name='%s')",
+        rms_db,
+        getattr(_cap, "current_device_index", None),
+        getattr(_cap, "current_device_name", None) or "?",
+    )
     return True
 
 
@@ -574,6 +592,87 @@ def _start_capture_signal_check(duration_s: float = 5.0):
     threading.Thread(
         target=_check_batch_capture_signal, args=(duration_s,), daemon=True,
     ).start()
+
+
+def _sync_capture_state_from_module(fallback_index=None, fallback_name=None):
+    """Sync the selection globals with what the capture module actually opened.
+
+    Device indices are only meaningful within a single PyAudio enumeration —
+    the *name* is the stable identity used to detect a mismatch.
+    """
+    actual_index = getattr(_cap, "current_device_index", None)
+    actual_name = getattr(_cap, "current_device_name", None)
+    _state.audio_capture_device_index = (
+        actual_index if actual_index is not None else fallback_index
+    )
+    _state.audio_capture_device_name = actual_name or fallback_name
+    return _state.audio_capture_device_index, _state.audio_capture_device_name
+
+
+def _ensure_batch_capture_stream() -> bool:
+    """Ensure an open capture stream matches the selected device and is alive.
+
+    Reopens the stream (resolved by device NAME so a shifted PortAudio index
+    cannot pick a different endpoint) when the stream is missing, inactive, or
+    bound to a different device than the one currently selected.  Returns True
+    when a usable stream is open.
+    """
+    from playlist_arranger.audio.capture import start_audio_capture, stop_capture
+
+    stream = _state.stream
+    selected_idx = _state.audio_capture_device_index
+    selected_name = _state.audio_capture_device_name
+
+    if stream is not None:
+        try:
+            active = stream.is_active()
+        except Exception:
+            active = True  # test/mock stream without is_active → assume usable
+        opened_name = getattr(_cap, "current_device_name", None)
+        if active and (not selected_name or not opened_name or opened_name == selected_name):
+            return True
+        logger.warning(
+            "Batch: capture stream is not usable (active=%s, opened='%s', selected=%r) "
+            "— reopening the selected capture device",
+            active, opened_name, selected_name,
+        )
+        try:
+            stop_capture(_state.pa, stream)
+        except Exception:
+            logger.exception("Batch: failed to close stale capture stream")
+        _state.pa = None
+        _state.stream = None
+
+    if selected_idx is None and not selected_name:
+        return False
+
+    try:
+        _state.pa, _state.stream, dev_name = start_audio_capture(
+            selected_idx, device_name=selected_name,
+        )
+    except Exception:
+        logger.exception(
+            "Batch: failed to reopen capture device (index=%r name=%r)",
+            selected_idx, selected_name,
+        )
+        _state.pa = None
+        _state.stream = None
+        return False
+
+    if _state.stream is None:
+        logger.error(
+            "Batch: could not open capture device (index=%r name=%r): %s",
+            selected_idx, selected_name, dev_name,
+        )
+        _state.pa = None
+        return False
+
+    actual_idx, actual_name = _sync_capture_state_from_module(selected_idx, selected_name)
+    logger.info(
+        "Batch: capture stream (re)opened on device index=%s name='%s'",
+        actual_idx, actual_name,
+    )
+    return True
 
 
 def _handle_batch_natural_end_and_advance(finished_track_id: str | None):
@@ -635,6 +734,10 @@ def _detect_capture_device(dwell_s: float = 1.5):
         return None
 
     previous_index = _state.audio_capture_device_index
+    previous_name = (
+        _state.audio_capture_device_name
+        or getattr(_cap, "current_device_name", None)
+    )
     if _state.stream is not None:
         stop_capture(_state.pa, _state.stream)
         _state.pa = None
@@ -644,7 +747,11 @@ def _detect_capture_device(dwell_s: float = 1.5):
     try:
         for d in devices:
             try:
-                pa, stream, _dev_name = start_audio_capture(d["index"])
+                # Resolve by NAME against the fresh PyAudio enumeration — probing
+                # by index from an earlier enumeration can hit the wrong device.
+                pa, stream, _dev_name = start_audio_capture(
+                    d["index"], device_name=d.get("name"),
+                )
             except Exception:
                 logger.exception("Detect capture device: failed to open '%s'", d.get("name"))
                 continue
@@ -667,10 +774,13 @@ def _detect_capture_device(dwell_s: float = 1.5):
             if best is None or rms_db > best[2]:
                 best = (int(d["index"]), d.get("name", "?"), rms_db)
     finally:
-        if previous_index is not None:
+        if previous_index is not None or previous_name:
             try:
-                _state.pa, _state.stream, _name = start_audio_capture(previous_index)
-                _state.audio_capture_device_index = previous_index
+                _state.pa, _state.stream, _name = start_audio_capture(
+                    previous_index, device_name=previous_name,
+                )
+                if _state.stream is not None:
+                    _sync_capture_state_from_module(previous_index, previous_name)
             except Exception:
                 logger.exception("Detect capture device: failed to restore the previous device")
 
@@ -1746,6 +1856,10 @@ def build_spotify_section(set_page_cb):
                 logger.warning(_device_warning)
             if default_audio_idx is not None and default_audio_idx not in audio_device_options:
                 default_audio_idx = None
+            default_dev = (
+                next((d for d in devices if str(d["index"]) == default_audio_idx), None)
+                if default_audio_idx is not None else None
+            )
 
             with ui.row().classes("w-full items-start gap-2 mb-2"):
                 # Defensive: only pass value= if it's a valid option key
@@ -1779,8 +1893,22 @@ def build_spotify_section(set_page_cb):
                         _state.pa = None
                         _state.stream = None
                     _state.audio_capture_device_index = idx
-                    _state.pa, _state.stream, started_name = start_audio_capture(idx)
-                    audio_device_select.set_value(str(idx))
+                    _state.audio_capture_device_name = dev_name
+                    _state.pa, _state.stream, started_name = start_audio_capture(
+                        idx, device_name=dev_name,
+                    )
+                    if _state.stream is None:
+                        _state.pa = None
+                        _state.audio_capture_device_index = None
+                        _state.audio_capture_device_name = None
+                        logger.error(
+                            "Detect capture device: could not open selected device index=%s name=%r",
+                            idx, dev_name,
+                        )
+                        ui.notify(f"Could not open '{dev_name}'", type="negative")
+                        return
+                    actual_idx, _actual_name = _sync_capture_state_from_module(idx, dev_name)
+                    audio_device_select.set_value(str(actual_idx))
                     ui.notify(f"Capture device: '{started_name}' (measured {rms_db:.1f} dB)",
                               type="positive")
 
@@ -1803,22 +1931,59 @@ def build_spotify_section(set_page_cb):
                 raw_val = audio_device_select.value
                 if raw_val is not None:
                     idx = int(raw_val)
-                    _state.audio_capture_device_index = idx
                     selected_dev = next((d for d in devices if d["index"] == idx), None)
-                    if selected_dev:
-                        app.storage.general["audio_capture_device_name"] = selected_dev["name"]
+                    sel_name = selected_dev.get("name") if selected_dev else None
+                    _state.audio_capture_device_index = idx
+                    _state.audio_capture_device_name = sel_name
+                    if sel_name:
+                        app.storage.general["audio_capture_device_name"] = sel_name
                     if _state.stream:
                         stop_capture(_state.pa, _state.stream)
                         _state.pa = None
                         _state.stream = None
-                    _state.pa, _state.stream, dev_name = start_audio_capture(idx)
-                    logger.info("Audio capture started on: %s", dev_name)
+                    _state.pa, _state.stream, dev_name = start_audio_capture(
+                        idx, device_name=sel_name,
+                    )
+                    if _state.stream is None:
+                        _state.pa = None
+                        _state.audio_capture_device_index = None
+                        _state.audio_capture_device_name = None
+                        logger.error(
+                            "Audio capture: failed to open device index=%s name=%r",
+                            idx, sel_name,
+                        )
+                        ui.notify("Could not open the selected capture device", type="negative")
+                    else:
+                        actual_idx, _actual_name = _sync_capture_state_from_module(idx, sel_name)
+                        logger.info("Audio capture started on: %s (index=%s)", dev_name, actual_idx)
 
             audio_device_select.on("update:model-value", on_audio_device_change)
 
-            if default_audio_idx and not _state.stream:
+            if default_audio_idx is not None and not _state.stream:
+                _idx = int(default_audio_idx)
+                _sel_name = default_dev.get("name") if default_dev else None
+                _state.audio_capture_device_index = _idx
+                _state.audio_capture_device_name = _sel_name
+                _state.pa, _state.stream, dev_name = start_audio_capture(
+                    _idx, device_name=_sel_name,
+                )
+                if _state.stream is None:
+                    logger.error(
+                        "Audio capture: failed to open saved device index=%s name=%r",
+                        _idx, _sel_name,
+                    )
+                    _state.pa = None
+                    _state.audio_capture_device_index = None
+                    _state.audio_capture_device_name = None
+                else:
+                    _sync_capture_state_from_module(_idx, _sel_name)
+                    logger.info("Audio capture started on: %s", dev_name)
+            elif default_audio_idx is not None and default_dev is not None:
+                # Stream already open from an earlier build — keep the state in
+                # sync with what the dropdown displays; _ensure_batch_capture_stream
+                # reopens it if the device differs.
                 _state.audio_capture_device_index = int(default_audio_idx)
-                _state.pa, _state.stream, dev_name = start_audio_capture(int(default_audio_idx))
+                _state.audio_capture_device_name = default_dev.get("name")
 
             _build_now_playing_card()
 
@@ -1944,12 +2109,16 @@ def _on_start_batch():
         ui.notify("Connect Spotify and select a device first", type="warning")
         return
 
-    # Preflight: without an open capture device every track would be rejected
-    # for low signal (wrong endpoint / no audio at all) — refuse to start.
-    if _state.audio_capture_device_index is None or _state.stream is None:
+    # Preflight: ensure an open capture stream on the SELECTED device (reopening
+    # by device name if the stream is missing, dead, or bound to a different
+    # device than the dropdown shows).  Without this every track would be
+    # rejected for low signal from the wrong endpoint.
+    if not _ensure_batch_capture_stream():
         logger.warning(
-            "Batch: no audio capture device is open (index=%r, stream=%r) — not starting",
-            _state.audio_capture_device_index, _state.stream,
+            "Batch: no usable audio capture device (index=%r, name=%r, stream=%r) — not starting",
+            _state.audio_capture_device_index,
+            _state.audio_capture_device_name,
+            _state.stream,
         )
         ui.notify(
             "No audio capture device is open — select the loopback device of the "

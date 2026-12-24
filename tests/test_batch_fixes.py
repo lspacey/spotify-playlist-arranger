@@ -767,7 +767,7 @@ def test_detect_capture_device_picks_the_loudest_loopback(monkeypatch, caplog):
     monkeypatch.setattr("playlist_arranger.audio.capture.list_loopback_devices",
                         lambda: devices)
     monkeypatch.setattr("playlist_arranger.audio.capture.start_audio_capture",
-                        lambda idx: (("pa", idx), object(), f"dev{idx}"))
+                        lambda idx, device_name=None: (("pa", idx), object(), f"dev{idx}"))
     monkeypatch.setattr("playlist_arranger.audio.capture.stop_capture", lambda pa, st: None)
     monkeypatch.setattr(_ps, "_measure_capture_rms_db",
                         lambda duration_s=1.5, poll_interval=0.25: rms_seq.pop(0))
