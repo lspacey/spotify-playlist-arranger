@@ -1003,13 +1003,13 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
             "candidate-guided local search"
         )
         best_order, best_cost = None, float("inf")
-        no_improve_runs = 0
         for run in range(N_RUNS):
-            def _on_improvement(kick, total_kicks, cost, _run=run):
-                _log(
-                    f"  Run {_run+1}/{N_RUNS} ILS kick {kick}/{total_kicks} "
-                    f"best={cost:.4f}"
-                )
+            def _on_improvement(kick, total_kicks, cost, _run=run, _best=best_cost):
+                if cost < _best - 1e-12:
+                    _log(
+                        f"  Run {_run+1}/{N_RUNS} ILS kick {kick}/{total_kicks} "
+                        f"best={cost:.4f}"
+                    )
 
             candidate = _solve_atsp_with_anchors(
                 all_indices, anchors_idx, slots, D, iterations=iters,
@@ -1018,16 +1018,7 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
             cost = _path_cost(candidate, D)
             if cost < best_cost - 1e-12:
                 best_cost, best_order = cost, candidate
-                no_improve_runs = 0
-            else:
-                no_improve_runs += 1
             _log(f"  Run {run+1}/{N_RUNS}  best={best_cost:.4f}")
-            if no_improve_runs >= 3 and run + 1 < N_RUNS:
-                _log(
-                    f"  Stopping early after {run+1} run(s): no improvement "
-                    "in the last 3 runs"
-                )
-                break
 
         ordered = best_order
         _log(f"Best cost: {best_cost:.4f}")
