@@ -6,6 +6,7 @@ _solve_atsp_with_anchors() already handles anchors=[] natively.
 """
 
 import numpy as np
+import pytest
 from unittest.mock import patch
 
 from playlist_arranger.sorting.stats_analysis import (
@@ -123,6 +124,27 @@ def test_run_smart_sorting_with_empty_anchor_plan_still_sorts():
     )
     assert {d["track_id"] for d in ordered_descs} == set(track_ids)
     assert cost > 0.0, f"Cost must be nonzero, got {cost}"
+
+
+def test_run_smart_sorting_rejects_anchor_plan_without_placeholders():
+    """An anchors-only plan with free tracks must fail clearly, not drop tracks."""
+    from playlist_arranger.sorting.solver import _run_smart_sorting
+
+    track_ids = [f"tid{i}" for i in range(4)]
+    descs = [{"track_id": tid, "name": f"Track {i}", "artist": "Artist"}
+             for i, tid in enumerate(track_ids)]
+    db = _fake_db(track_ids)
+    plan = [{"type": "anchor", "track_id": track_ids[0]}]
+
+    with patch("playlist_arranger.sorting.solver._load_anchors_file",
+               return_value=plan), \
+         patch("playlist_arranger.sorting.solver._load_embedding",
+               return_value=None):
+        with pytest.raises(RuntimeError, match="no placeholders"):
+            _run_smart_sorting(
+                db, descs, pl_id="fake_no_placeholders", pl_name="No Placeholders",
+                stats_cache=_fake_stats_cache(),
+            )
 
 
 def test_stats_cache_weights_actually_affect_distance_matrix():

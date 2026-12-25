@@ -476,8 +476,9 @@ def _update_logs_summary(*, weights: dict[str, float] | None = None) -> None:
         f"Penalties: artist={params.get('artist_penalty', 0):.3f}, "
         f"album={params.get('album_penalty', 0):.3f}, "
         f"duration_tolerance={params.get('duration_tolerance', 0):.3f}",
-        f"SA: budget={params.get('iterations_multiplier', 0)}×n, "
-        f"runs={params.get('n_runs', 0)}; temperatures calibrated per matrix",
+        f"ILS: runs={params.get('n_runs', 0)}, "
+        f"kicks_per_run={params.get('kicks_per_run', 0)}; "
+        "candidate-guided local search",
     ]
     from playlist_arranger.sorting.solver import get_last_scoring_diagnostics
     diagnostics = get_last_scoring_diagnostics()
@@ -515,12 +516,17 @@ def _build_penalties_and_sa_from_cache_or_settings() -> dict:
     Current settings are authoritative; a stats snapshot only records
     what an analysis used.
     """
+    from playlist_arranger.sorting.solver import _kicks_per_run_from_multiplier
+
     s = load_settings()
     return {
         "artist_penalty": s.artist_penalty,
         "album_penalty": s.album_penalty,
         "duration_tolerance": s.duration_tolerance,
         "iterations_multiplier": s.sa_iterations_multiplier,
+        "kicks_per_run": _kicks_per_run_from_multiplier(
+            s.sa_iterations_multiplier
+        ),
         "n_runs": s.sa_n_runs,
         "T_start": s.sa_T_start,
         "T_end": s.sa_T_end,
@@ -757,16 +763,19 @@ def _render_full_stats_panel():
                                       "in duration by MORE than this fraction is a penalty applied "
                                       "(penalty = min(rel_diff × 0.5, 1.0) × 0.10). "
                                       "Higher tolerance = penalty only kicks in for LARGER duration gaps.",
-                "iterations_multiplier": "Controls how many SA iterations run per restart, "
-                                         "scaled by track count (iterations = track_count × this value). "
+                "iterations_multiplier": "Maps explicitly to ILS kicks per run: "
+                                         "clamp(multiplier // 80, 3, 60). "
+                                         "Default 500 → 6 kicks per run; 2000 → 25 kicks. "
+                                         "Each kick is a random perturbation followed by a full "
+                                         "candidate-guided local-search descent. "
                                          "Higher = slower but more thorough search.",
-                "n_runs": "Number of independent SA restarts with different random starting orders. "
-                          "Higher = more likely to find the global optimum, but slower.",
-                "T_start": "Simulated annealing starting temperature. "
-                           "Higher values allow the algorithm to explore worse solutions early on.",
-                "T_end": "Simulated annealing ending temperature. "
-                         "As temperature cools to this value, the algorithm settles into a fixed order. "
-                         "Rarely needs tuning.",
+                "n_runs": "Number of independent runs/restarts with different random starting orders. "
+                          "All runs execute (no early stopping). Higher = more likely to find a "
+                          "better route, but slower.",
+                "T_start": "Legacy simulated-annealing parameter — currently unused by the "
+                           "candidate-guided ILS solver.",
+                "T_end": "Legacy simulated-annealing parameter — currently unused by the "
+                         "candidate-guided ILS solver.",
             }
 
             with ui.row().classes("gap-4 items-start flex-wrap"):

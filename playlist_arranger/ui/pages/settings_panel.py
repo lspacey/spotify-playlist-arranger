@@ -87,21 +87,22 @@ def build_settings_dialog():
 
         # ─── SA algorithm parameters ────────────────────────────────────────
         with ui.card().classes("w-full"):
-            ui.label("SA Algorithm Parameters").classes("text-lg font-bold mb-2")
+            ui.label("Solver Parameters (candidate-guided ILS)").classes("text-lg font-bold mb-2")
             with ui.row().classes("w-full gap-4"):
                 sa_iter = ui.number(
-                    label="Iterations multiplier",
+                    label="Kicks multiplier (÷80)",
                     value=s.sa_iterations_multiplier, min=100, max=2000,
-                ).classes("w-32")
+                ).classes("w-44")
                 sa_runs = ui.number(
-                    label="N_RUNS", value=s.sa_n_runs, min=10, max=500,
-                ).classes("w-32")
+                    label="Runs (all execute)",
+                    value=s.sa_n_runs, min=10, max=500,
+                ).classes("w-40")
                 sa_T_start = ui.number(
-                    label="T_start (auto)", value=s.sa_T_start,
-                ).classes("w-32").props("disable")
+                    label="T_start (legacy, unused)", value=s.sa_T_start,
+                ).classes("w-48").props("disable")
                 sa_T_end = ui.number(
-                    label="T_end (auto)", value=s.sa_T_end,
-                ).classes("w-40").props("disable")
+                    label="T_end (legacy, unused)", value=s.sa_T_end,
+                ).classes("w-48").props("disable")
 
             ui.label("Weights (relative shares — normalized automatically)").classes("text-md font-bold mt-4 mb-2")
             with ui.row().classes("w-full gap-4"):

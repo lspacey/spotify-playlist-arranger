@@ -357,6 +357,19 @@ def _auto_temperatures(D):
     return t_start, t_end
 
 
+def _kicks_per_run_from_multiplier(multiplier) -> int:
+    """Map ``Settings.sa_iterations_multiplier`` to ILS kicks per run.
+
+    Explicit mapping: ``clamp(multiplier // 80, 3, 60)``.
+    The default 500 -> 6 kicks per run; 2000 -> 25 kicks per run.
+    """
+    try:
+        value = int(multiplier)
+    except (TypeError, ValueError):
+        value = 500
+    return max(3, min(60, value // 80))
+
+
 # ── Fast list-based route helpers (O(1) move deltas) ─────────────────────────
 
 def _path_cost_fast(order, D):
@@ -655,19 +668,28 @@ def _perturb_order(order, rng, anchors_set, slot_open):
 
 def _solve_atsp_with_anchors(
     all_ids, anchors, slots, D, iterations=None, T_start=None, T_end=None,
-    stagnation_limit=None, on_improvement=None,
+    stagnation_limit=None, on_improvement=None, kicks=None,
+    distance_list=None, candidates=None,
 ):
     """Directed ATSP path solver with anchor/slot constraints.
 
     Uses nearest-neighbour construction followed by candidate-guided
     first-improvement local search (block relocations of length 1-5 and
-    swaps) with iterated-local-search kicks.  ``iterations`` controls the
-    number of ILS kicks; the first descent always runs to convergence.
-    ``T_start``/``T_end`` and ``stagnation_limit`` are accepted for backward
-    compatibility and are no longer used by the search.
+    swaps) with iterated-local-search kicks.  ``kicks`` (or ``iterations``,
+    mapped via ``n_iters // (n * 80)``) controls the number of ILS kicks;
+    the first descent always runs to convergence.  ``T_start``/``T_end`` and
+    ``stagnation_limit`` are accepted for backward compatibility and are no
+    longer used by the search.
+
+    ``distance_list`` and ``candidates`` may be supplied by callers that
+    reuse the same distance matrix across runs (avoids rebuilding per run).
 
     ``on_improvement(kick, total_kicks, best_cost)`` is invoked whenever an
     ILS kick beats the best cost so far.
+
+    Raises ``ValueError`` if the anchor plan has no open slots (no
+    placeholders) while free tracks remain — they would otherwise be
+    silently dropped.
     """
     all_ids = list(all_ids)
     n = len(all_ids)
@@ -686,10 +708,19 @@ def _solve_atsp_with_anchors(
     slot_open = (list(slots) + [False] * n_slots)[:n_slots]
     open_slots = [i for i, value in enumerate(slot_open) if value]
     if not open_slots:
-        return [x for x in all_ids if x in anchor_set]
+        if free_ids:
+            raise ValueError(
+                "Anchor plan has no placeholders — "
+                f"{len(free_ids)} free track(s) have nowhere to go. "
+                "Add a placeholder to the plan or clear anchors before sorting."
+            )
+        return list(anchors)
 
     # Fast row-indexable copy of the distance matrix.
-    Dl = D.tolist() if hasattr(D, "tolist") else D
+    if distance_list is not None:
+        Dl = distance_list
+    else:
+        Dl = D.tolist() if hasattr(D, "tolist") else D
 
     # ── Initialization: NN inside each open slot / full free route ───────
     if not anchors:
@@ -717,8 +748,11 @@ def _solve_atsp_with_anchors(
     best_order = list(order)
     best_cost = cost
 
-    k = min(16, max(1, n - 1))
-    cands = _build_candidate_lists(all_ids, Dl, k)
+    if candidates is None:
+        k = min(16, max(1, n - 1))
+        cands = _build_candidate_lists(all_ids, Dl, k)
+    else:
+        cands = candidates
     anchor_ids = list(anchors)
 
     # First descent always runs to a local optimum (never cut off mid-sweep).
@@ -729,10 +763,13 @@ def _solve_atsp_with_anchors(
     if cost < best_cost - 1e-12:
         best_order, best_cost = order, cost
 
-    # ``iterations`` (old proposal count, default n*500) maps to a modest
-    # number of ILS kicks.  Each kick is a full perturbation + descent.
-    n_iters = max(1, int(iterations))
-    total_kicks = max(3, min(60, n_iters // max(1, n * 80)))
+    if kicks is not None:
+        total_kicks = max(1, int(kicks))
+    else:
+        # ``iterations`` (old proposal count, default n*500) maps to a modest
+        # number of ILS kicks.  Each kick is a full perturbation + descent.
+        n_iters = max(1, int(iterations))
+        total_kicks = max(3, min(60, n_iters // max(1, n * 80)))
 
     for kick in range(1, total_kicks + 1):
         if n <= 12 and not anchors and random.random() < 0.5:
@@ -786,8 +823,8 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
         Synchronous progress callback.  Called from the worker thread; the
         caller is responsible for thread-safe delivery to the UI.
     settings : ``config.Settings``, optional
-        If None, ``config.load_settings()`` is called to read SA parameters
-        (iterations multiplier, n_runs, T_start, T_end).
+        If None, ``config.load_settings()`` is called to read solver
+        parameters (kicks multiplier mapping to ``kicks_per_run``, n_runs).
     stats_cache : ``StatsResult`` | None, optional
         Pre-loaded per-playlist calibration stats.  If None, the solver
         refuses to run (raises RuntimeError) — sorting requires valid
@@ -885,6 +922,13 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
                     plan[k]["type"] == "placeholder"
                     for k in range(ap[-1] + 1, len(plan))
                 )
+            )
+
+        if anchors_idx and not any(slots) and len(track_ids) > len(anchors_idx):
+            raise RuntimeError(
+                "Anchor plan has no placeholders — free tracks have nowhere "
+                "to go. Add a placeholder to the plan or clear anchors before "
+                "sorting."
             )
 
         # Load track data from DB + embeddings
@@ -995,11 +1039,20 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
             _update_last_histogram_path(hist_path)
 
         all_indices = list(range(len(all_tracks)))
-        iters = max(n_total * settings.sa_iterations_multiplier, 5000)
         N_RUNS = settings.sa_n_runs
+        kicks_per_run = _kicks_per_run_from_multiplier(
+            settings.sa_iterations_multiplier
+        )
+        # These depend only on the distance matrix / track list, not on the
+        # run — build once and reuse across all runs.
+        Dl_shared = D.tolist() if hasattr(D, "tolist") else D
+        candidate_limit = min(16, max(1, len(all_indices) - 1))
+        cands_shared = _build_candidate_lists(
+            all_indices, Dl_shared, candidate_limit
+        )
 
         _log(
-            f"SA: up to {N_RUNS} runs × {iters} proposals, "
+            f"SA: {N_RUNS} runs × {kicks_per_run} kicks per run, "
             "candidate-guided local search"
         )
         best_order, best_cost = None, float("inf")
@@ -1012,8 +1065,9 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
                     )
 
             candidate = _solve_atsp_with_anchors(
-                all_indices, anchors_idx, slots, D, iterations=iters,
+                all_indices, anchors_idx, slots, D, kicks=kicks_per_run,
                 on_improvement=_on_improvement,
+                distance_list=Dl_shared, candidates=cands_shared,
             )
             cost = _path_cost(candidate, D)
             if cost < best_cost - 1e-12:

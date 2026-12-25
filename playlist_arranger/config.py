@@ -363,9 +363,15 @@ class Settings:
     cache_dir: pathlib.Path = CACHE_DIR_DEFAULT
     anchors_dir: pathlib.Path = ANCHORS_DIR_DEFAULT
 
-    # SA algorithm parameters
+    # Solver (candidate-guided ILS) parameters.
+    # sa_iterations_multiplier maps explicitly to kicks per run:
+    #   kicks_per_run = clamp(sa_iterations_multiplier // 80, 3, 60)
+    # Default 500 -> 6 kicks per run; 2000 -> 25 kicks per run.
     sa_iterations_multiplier: int = 500
+    # Number of independent runs/restarts. All runs execute (no early stop).
     sa_n_runs: int = 100
+    # Legacy simulated-annealing temperatures: retained for settings/cache
+    # backward compatibility; ignored by the current solver.
     sa_T_start: float = 1.0
     sa_T_end: float = 1e-4
 
