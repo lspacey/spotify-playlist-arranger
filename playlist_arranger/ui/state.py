@@ -19,6 +19,42 @@ current_sorted_descs: list = []
 
 # ─── Shared playlist selection (same playlist selected across all pages) ──────
 selected_playlist_id: str | None = None
+_UI_STATE_FILE = "ui_state.json"
+
+
+def _ui_state_path() -> pathlib.Path:
+    from playlist_arranger.config import CACHE_DIR_DEFAULT
+
+    return pathlib.Path(CACHE_DIR_DEFAULT) / _UI_STATE_FILE
+
+
+def get_selected_playlist_id() -> str | None:
+    """Return the shared Anchors/Sorting playlist selection, restoring it from disk."""
+    global selected_playlist_id
+    if selected_playlist_id is None:
+        try:
+            import json as _json
+
+            path = _ui_state_path()
+            if path.exists():
+                selected_playlist_id = _json.loads(path.read_text(encoding="utf-8")).get("selected_playlist_id")
+        except Exception:
+            logger.debug("Could not read %s", _UI_STATE_FILE, exc_info=True)
+    return selected_playlist_id
+
+
+def set_selected_playlist_id(pl_id: str | None) -> None:
+    """Remember the shared playlist selection in memory and in cache/ui_state.json."""
+    global selected_playlist_id
+    selected_playlist_id = pl_id or None
+    if not pl_id:
+        return
+    try:
+        from playlist_arranger.cache.store import atomic_write_json
+
+        atomic_write_json(_ui_state_path(), {"selected_playlist_id": pl_id})
+    except Exception:
+        logger.debug("Could not write %s", _UI_STATE_FILE, exc_info=True)
 
 # ─── Spotify state ──────────────────────────────────────────────────────────
 sp = None  # spotipy.Spotify instance
@@ -126,7 +162,7 @@ def load_analysis_queue():
 
             data = _json.loads(qf.read_text(encoding="utf-8"))
             if isinstance(data, list):
-                analysis_queue = data
+                analysis_queue[:] = data
         except Exception:
             logger.exception("Failed to load analysis queue from disk")
 

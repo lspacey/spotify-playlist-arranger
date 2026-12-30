@@ -110,6 +110,17 @@ def rebuild_queue_ui():
         logger.debug("Could not verify client connection — skipping queue UI rebuild")
         return
 
+    # Remember which rows the user (or the now-playing highlight) had selected,
+    # keyed by track ID, so removing a finished track doesn't wipe the
+    # selection of the track that is currently playing.
+    preserved_keys = set()
+    if _queue_table_ref is not None:
+        try:
+            preserved_keys = {r.get("key") for r in (_queue_table_ref.selected or []) if r.get("key")}
+        except Exception:
+            preserved_keys = set()
+
+    update_queue_label()
     _queue_container.clear()
     # Clamp saved page after potential track removals (e.g. analysis-complete
     # auto-removal) — if user was on page 3 of 3 and one track dropped the
@@ -118,7 +129,23 @@ def rebuild_queue_ui():
     with _queue_container:
         # Controls above the table for immediate access
         _render_queue_controls_fn()
-        render_queue_table()
+        render_queue_table(preserved_keys)
+
+
+def _row_key(track: dict, position: int) -> str:
+    """Stable row key: track ID (queue is de-duplicated), position as fallback."""
+    tid = track.get("id") or ""
+    return tid if tid else f"pos-{position}"
+
+
+def _batch_playing_track_id() -> str | None:
+    try:
+        from playlist_arranger.analysis import batch_analyzer as _ba
+        if _ba._batch_processing:
+            return _ba._batch_current_track_id
+    except Exception:
+        pass
+    return None
 
 
 def update_queue_row_desc(track_id: str) -> bool:
@@ -262,11 +289,14 @@ def update_queue_label():
         _queue_expansion_ref.set_text(label)
 
 
-def render_queue_table():
+def render_queue_table(preserved_keys=None):
     global _queue_table_ref, _queue_rows_cache
     if not _state.analysis_queue:
+        _queue_table_ref = None
+        _queue_rows_cache = []
         ui.label("Queue is empty").classes("text-sm text-gray-400 italic")
         return
+    playing_tid = _batch_playing_track_id()
 
     columns = [
         {"name": "idx", "label": "#", "field": "idx", "sortable": True},
@@ -280,16 +310,21 @@ def render_queue_table():
     for i, t in enumerate(_state.analysis_queue, 1):
         dur_ms = t.get("duration_ms", 0)
         dur_str = f"{dur_ms // 60000}:{(dur_ms // 1000) % 60:02d}" if dur_ms else "?"
+        active = ""
         if _state.analysis_current_track_id and t.get("id") == _state.analysis_current_track_id:
-            status = "⏳ Processing"
+            active = "analyzing"
             combined = _state.get_track_status_with_desc(t)
-            combined["status"] = status
+            combined["status"] = "⏳ Analyzing"
+        elif playing_tid and t.get("id") == playing_tid:
+            active = "playing"
+            combined = _state.get_track_status_with_desc(t)
+            combined["status"] = "▶ Playing (capturing)"
         else:
             combined = _state.get_track_status_with_desc(t)
             # A track this batch run could not analyse keeps a visible
             # "failed: <reason>" status (it stays in the queue, never replayed).
             combined["status"] = queue_row_status(t, combined=combined)
-        rows.append({"idx": i, "name": t.get("name", "")[:42], "artist": t.get("artist", "")[:40],
+        rows.append({"key": _row_key(t, i), "active": active, "idx": i, "name": t.get("name", "")[:42], "artist": t.get("artist", "")[:40],
                      "duration": dur_str, "status": combined["status"],
                      "desc": combined["desc"],
                      "desc_icon": combined["desc_icon"],
@@ -299,7 +334,7 @@ def render_queue_table():
                      "track_name_original": t.get("name", "")})
 
     _queue_table_ref = ui.table(
-        columns=columns, rows=rows, row_key="idx",
+        columns=columns, rows=rows, row_key="key",
         selection="multiple",
         pagination=_tp.get_default_pagination(),
         on_pagination_change=_tp.on_pagination_change_handler("__queue__"),
@@ -315,8 +350,30 @@ def render_queue_table():
       </span>
     </q-td>
     """)
+    _queue_table_ref.add_slot("body-cell-status", r"""
+    <q-td :props="props">
+      <q-badge v-if="props.row.active === 'playing'" color="green" class="q-px-sm">
+        <q-spinner-audio size="12px" class="q-mr-xs" />{{ props.value }}
+      </q-badge>
+      <q-badge v-else-if="props.row.active === 'analyzing'" color="orange" class="q-px-sm">
+        <q-spinner size="12px" class="q-mr-xs" />{{ props.value }}
+      </q-badge>
+      <span v-else-if="String(props.value).startsWith('failed')" class="text-negative">{{ props.value }}</span>
+      <span v-else>{{ props.value }}</span>
+    </q-td>
+    """)
+    _queue_table_ref.add_slot("body-cell-name", r"""
+    <q-td :props="props" :class="props.row.active ? 'text-weight-bold text-primary' : ''">
+      {{ props.value }}
+    </q-td>
+    """)
     _queue_table_ref.on("desc_click", _desc_icon_click)
     _queue_rows_cache = rows
+    keep = set(preserved_keys or ())
+    if playing_tid:
+        keep.add(playing_tid)
+    if keep:
+        _queue_table_ref.selected = [r for r in rows if r["key"] in keep]
 
     def on_row_dblclick(e):
         row_data = e.args[1] if isinstance(e.args, list) and len(e.args) >= 2 else {}

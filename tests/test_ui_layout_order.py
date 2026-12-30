@@ -96,7 +96,7 @@ def test_analysis_queue_controls_before_table():
     for i, line in enumerate(lines):
         if "_render_queue_controls_fn()" in line.strip():
             controls_line = i
-        if "render_queue_table()" in line.strip():
+        if "render_queue_table(" in line.strip() and "def " not in line:
             table_line = i
 
     assert controls_line is not None, (
@@ -144,7 +144,7 @@ def test_rebuild_queue_ui_controls_before_table():
     for i, line in enumerate(lines):
         if "_render_queue_controls_fn()" in line.strip():
             controls_line = i
-        if "render_queue_table()" in line.strip():
+        if "render_queue_table(" in line.strip() and "def " not in line:
             table_line = i
 
     assert controls_line is not None, (

@@ -319,7 +319,10 @@ def init_spotify(progress_cb=None):
 
 
 def get_own_playlists(sp, user_id):
-    """Get all playlists owned by user_id. Returns {id: name} dict."""
+    """Get all playlists owned by user_id, sorted by name (case-insensitive).
+
+    Returns a list of ``{"id", "name", "tracks": {"total"}}`` dicts.
+    """
     playlists = []
     limit = 50
     offset = 0
@@ -328,11 +331,14 @@ def get_own_playlists(sp, user_id):
         items = result.get("items") or []
         for pl in items:
             if pl.get("owner", {}).get("id") == user_id:
-                playlists.append({"id": pl["id"], "name": pl["name"][:80]})
+                total = (pl.get("tracks") or pl.get("items") or {}).get("total")
+                playlists.append({"id": pl["id"], "name": (pl.get("name") or "")[:80],
+                                  "tracks": {"total": total}})
         if not result.get("next"):
             break
         offset += limit
         time.sleep(0.3)
+    playlists.sort(key=lambda p: (p["name"].casefold(), p["id"]))
     return playlists
 
 

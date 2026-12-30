@@ -94,7 +94,7 @@ def _drain_log_queue() -> None:
 def _on_playlist_selected(pl_id: str):
     global _playlist_tracks, _playlist_name, _stats_result, _current_snapshot_id
 
-    _state.selected_playlist_id = pl_id
+    _state.set_selected_playlist_id(pl_id)
 
     if not pl_id:
         _playlist_tracks = []
@@ -1377,7 +1377,7 @@ def build_smart_sorting():
         return
 
     options = {pl["id"]: pl["name"] for pl in playlists}
-    saved_id = getattr(_state, "selected_playlist_id", None)
+    saved_id = _state.get_selected_playlist_id()
     default_val = saved_id if saved_id in options else (list(options.keys())[0] if options else None)
 
     def on_change(e):

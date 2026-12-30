@@ -117,27 +117,21 @@ def test_analysis_complete_proceeds_on_connected_client(monkeypatch):
         _state.analysis_queue.append(track)
         _state.analysis_current_track_id = "test_live_001"
 
-        notify_calls = []
-        monkeypatch.setattr(ps.ui, "notify", lambda *a, **kw: notify_calls.append((a, kw)))
-
-        rebuild_calls = []
-        monkeypatch.setattr(ps, "_rebuild_queue_ui", lambda: rebuild_calls.append(1))
+        with ps._ui_pending_lock:
+            ps._ui_pending_queue.clear()
 
         ps._on_analysis_complete(track)
 
-        # Track removed
         remaining = [t for t in _state.analysis_queue if t.get("id") == "test_live_001"]
         assert len(remaining) == 0
 
-        # ui.notify WAS called
-        assert len(notify_calls) >= 1, "ui.notify must be called on live client"
-
-        # rebuild WAS called
-        assert len(rebuild_calls) >= 1, "_rebuild_queue_ui must be called on live client"
-
-        # Client context WAS entered
-        assert live_client._was_entered, "Client context must be entered on live client"
-
+        # UI work is deferred to the main loop (never done on the worker thread)
+        with ps._ui_pending_lock:
+            types = [i.get("type") for i in ps._ui_pending_queue]
+            ps._ui_pending_queue.clear()
+        assert "rebuild_queue" in types
+        assert "notify" in types
+        assert not live_client._was_entered, "worker thread must not enter client context"
     finally:
         _ph._page_client = orig_page_client
         _state.analysis_queue[:] = orig_queue
@@ -199,7 +193,9 @@ def test_all_bg_to_ui_callbacks_have_socket_connection_guard():
                 functions_with_page_client.append(node.name)
 
     # These are the known functions that use _ph._page_client from bg threads:
-    expected_callbacks = {"_on_analysis_complete", "_on_desc_generated"}
+    # _on_analysis_complete no longer touches the client: UI work is deferred
+    # to the main-loop drain via _ui_pending_queue.
+    expected_callbacks = {"_on_desc_generated"}
     found = set(functions_with_page_client) & expected_callbacks
 
     # Verify each callback has the guard pattern

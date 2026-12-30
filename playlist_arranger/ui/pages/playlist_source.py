@@ -127,18 +127,16 @@ def _on_analysis_complete(track_info: dict):
         _state.analysis_current_track_id = None
     logger.info("Auto-removed %d occurrence(s) of '%s' from analysis queue (after successful analysis)",
                 removed, track_info.get("name", "?")[:40])
-    # _page_client now accessed via _ph._page_client
-    if _ph._page_client is not None and getattr(_ph._page_client, 'has_socket_connection', False):
-        try:
-            with _ui_context_lock, _ph._page_client:
-                _update_queue_label()
-                _rebuild_queue_ui()
-                ui.notify(f"'{track_info.get('name', '?')[:30]}' removed from queue (analysis complete)",
-                          type="positive")
-        except RuntimeError:
-            logger.debug("_on_analysis_complete: client disconnected mid-callback")
-        except Exception:
-            logger.exception("Failed to rebuild queue UI from analysis-complete callback")
+    # Never touch NiceGUI elements from the worker thread: hand the rebuild and
+    # notification to the main-loop drain in _update_np_ui().  The rebuild there
+    # keeps the current selection (rows are keyed by track ID).
+    with _ui_pending_lock:
+        _ui_pending_queue.append({"type": "rebuild_queue"})
+        _ui_pending_queue.append({
+            "type": "notify",
+            "msg": f"'{track_info.get('name', '?')[:30]}' analysed and removed from queue",
+            "color": "positive",
+        })
 
 # Buffer-submitted callback: set processing status ONLY when worker starts
 # after coverage check passes (not when playback begins).
@@ -149,6 +147,8 @@ def _on_buffer_submitted(track_info: dict):
         _state.clear_analysis_failed(tid)
         # A real, analysable buffer breaks the consecutive low-signal streak.
         _ba.note_batch_track_analyzed()
+        with _ui_pending_lock:
+            _ui_pending_queue.append({"type": "rebuild_queue"})
         logger.debug("Worker started processing: %s", track_info.get("name", "?")[:30])
 
 def _on_buffer_discarded(track_info: dict, reason: str = "insufficient_coverage"):
@@ -166,6 +166,8 @@ def _on_buffer_discarded(track_info: dict, reason: str = "insufficient_coverage"
     if tid and _ba._batch_processing:
         _state.mark_analysis_failed(tid, reason)
         _ba.note_batch_track_failed(tid, reason)
+        with _ui_pending_lock:
+            _ui_pending_queue.append({"type": "rebuild_queue"})
 
 _live_ctx.on_buffer_submitted_cb = _on_buffer_submitted
 _live_ctx.on_buffer_discarded_cb = _on_buffer_discarded
@@ -1590,16 +1592,10 @@ def _update_np_ui():
             # queue globals now in _aq module
             if _aq._queue_table_ref is not None and _aq._queue_rows_cache:
                 ctid = _ba._batch_current_track_id
+                target_row = None
                 if ctid:
-                    # _queue_rows_cache maps to queue positions, not track IDs directly.
-                    # Build a local index: find which queue entry has this track ID.
-                    target_row = None
-                    for i, t in enumerate(_state.analysis_queue):
-                        if t.get("id") == ctid and i < len(_aq._queue_rows_cache):
-                            target_row = _aq._queue_rows_cache[i]
-                            break
-                if target_row is None and _aq._queue_rows_cache:
-                    target_row = _aq._queue_rows_cache[0]  # fallback: first row
+                    # Rows are keyed by track ID — select the playing track's row.
+                    target_row = next((r for r in _aq._queue_rows_cache if r.get("track_id") == ctid), None)
                 if target_row is not None:
                     _aq._queue_table_ref.selected = [target_row]
         _needs_queue_highlight = False
@@ -2349,12 +2345,16 @@ def _render_queue_controls():
             selected = list(_aq._queue_table_ref.selected) if hasattr(_aq._queue_table_ref, 'selected') else []
             if not selected:
                 return
-            to_remove = sorted((r["idx"] for r in selected), reverse=True)
-            for idx in to_remove:
-                i = idx - 1
-                if 0 <= i < len(_state.analysis_queue):
-                    with _state.analysis_queue_lock:
-                        del _state.analysis_queue[i]
+            # Remove by track ID — positions can shift if the analysis worker
+            # auto-removed a finished track since the table was rendered.
+            keys = {r.get("key") for r in selected}
+            with _state.analysis_queue_lock:
+                before = len(_state.analysis_queue)
+                _state.analysis_queue[:] = [
+                    t for i, t in enumerate(_state.analysis_queue, 1)
+                    if _aq._row_key(t, i) not in keys
+                ]
+                to_remove = range(before - len(_state.analysis_queue))
             _persist_queue()
             _update_queue_label()
             ui.notify(f"Removed {len(to_remove)} track(s) from queue", type="positive")

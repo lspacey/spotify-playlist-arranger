@@ -1448,7 +1448,7 @@ def _on_playlist_selected(pl_id: str):
     global _selected_anchor_idx
     global _gen_last_n
 
-    _state.selected_playlist_id = pl_id
+    _state.set_selected_playlist_id(pl_id)
 
     if not pl_id:
         return
@@ -1505,7 +1505,7 @@ def build_anchors():
 
     options = {pl["id"]: pl["name"] for pl in playlists}
 
-    saved_id = getattr(_state, "selected_playlist_id", None)
+    saved_id = _state.get_selected_playlist_id()
     default_val = saved_id if saved_id in options else (list(options.keys())[0] if options else None)
 
     def on_change(e):
