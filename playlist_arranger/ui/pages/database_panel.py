@@ -137,10 +137,10 @@ def build_database_dialog():
                     elif isinstance(args, list) and len(args) > 0 and isinstance(args[0], dict) and "id" in args[0]:
                         row_data = args[0]
                     if row_data and "id" in row_data:
-                        logger.info("Showing detail for track ID: %s", row_data["id"][:16])
+                        logger.debug("Showing detail for track ID: %s", row_data["id"][:16])
                         show_track_detail(row_data["id"])
                     else:
-                        logger.info("DB row clicked but could not extract ID from args: %s", str(args)[:120])
+                        logger.warning("DB row clicked but could not extract ID from args: %s", str(args)[:120])
 
                 track_table = ui.table(
                     columns=cols, rows=table_rows, row_key="name", pagination=50,

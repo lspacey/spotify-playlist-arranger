@@ -3278,14 +3278,10 @@ def test_chunked_progress_dismiss_behavioral():
 
                     # ── Run the actual async function ────────────────────
                     import asyncio
-                    loop = asyncio.new_event_loop()
-                    try:
-                        asyncio.set_event_loop(loop)
-                        loop.run_until_complete(_ap._on_run_generate())
-                    finally:
-                        loop.close()
-                        # Ensure a fresh event loop exists for subsequent tests
-                        asyncio.set_event_loop(asyncio.new_event_loop())
+                    # asyncio.run() also shuts down the default executor used
+                    # by asyncio.to_thread (loop.close() alone leaks its
+                    # non-daemon worker thread past the session).
+                    asyncio.run(_ap._on_run_generate())
 
         # ── Assertions ──────────────────────────────────────────────────
 

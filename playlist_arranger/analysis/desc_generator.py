@@ -403,7 +403,7 @@ def _search_track_context(track_name: str, artist: str) -> str | None:
             # Truncate synthesized answer to ~500 chars to keep prompt lean
             if len(answer) > 500:
                 answer = answer[:497] + "..."
-            logger.info(
+            logger.debug(
                 "Enriched description for %s with Tavily web context (%d chars)",
                 track_name, len(answer),
             )
@@ -464,7 +464,7 @@ def _search_track_context(track_name: str, artist: str) -> str | None:
             return None
 
         combined = " | ".join(parts)
-        logger.info(
+        logger.debug(
             "Enriched description for %s with Tavily web context (%d chars)",
             track_name, len(combined),
         )
@@ -507,7 +507,7 @@ def _try_generate_description(track_name: str, artist: str, album: str,
         return None
 
     for backend, model in candidates:
-        logger.info("Trying LLM backend: %s / %s for track '%s'",
+        logger.debug("Trying LLM backend: %s / %s for track '%s'",
                      backend, model, track_name[:40])
         try:
             # Initialize client for this specific backend
@@ -541,7 +541,7 @@ def _try_generate_description(track_name: str, artist: str, album: str,
                 cleaned = m.group(1).strip() if m else raw
 
             if cleaned:
-                logger.info("Generated description via %s/%s for '%s' (%d chars)",
+                logger.debug("Generated description via %s/%s for '%s' (%d chars)",
                             backend, model, track_name[:40], len(cleaned))
                 return cleaned
             else:
@@ -559,7 +559,7 @@ def _desc_worker_loop():
     """Worker thread loop: pulls one track ID, generates description, writes to DB."""
     global desc_generator_current_track_id, desc_generator_current_track_name
 
-    logger.info("Description generator worker thread started")
+    logger.debug("Description generator worker thread started")
     while not _desc_worker_stop.is_set():
         try:
             track_id = _desc_queue.get(timeout=1.0)
@@ -733,7 +733,7 @@ def _desc_worker_loop():
         desc_generator_current_track_id = None
         desc_generator_current_track_name = None
 
-    logger.info("Description generator worker thread stopped")
+    logger.debug("Description generator worker thread stopped")
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
@@ -786,7 +786,7 @@ def desc_queue_clear():
                 break
     desc_generator_current_track_id = None
     desc_generator_current_track_name = None
-    logger.info("Description queue cleared")
+    logger.debug("Description queue cleared")
 
 
 def desc_queue_size() -> int:
@@ -805,7 +805,7 @@ def start_desc_generator():
         _desc_worker_stop.clear()
         _desc_worker_thread = threading.Thread(target=_desc_worker_loop, daemon=True)
         _desc_worker_thread.start()
-        logger.info("Description generator worker started (idempotent)")
+        logger.debug("Description generator worker started (idempotent)")
 
 
 def stop_desc_generator():
@@ -813,7 +813,7 @@ def stop_desc_generator():
     global _desc_worker_started
     _desc_worker_stop.set()
     _desc_worker_started = False
-    logger.info("Description generator worker stop signalled")
+    logger.debug("Description generator worker stop signalled")
 
 
 __all__ = [

@@ -38,7 +38,7 @@ def load_cached_playlist_tracks(playlist_id: str) -> list:
     Detects and auto-deletes stale (0-track / missing-uri / corrupted)
     cache files, then falls through to the Spotify API.
     """
-    logger.info("Expanding playlist %s", playlist_id[:8])
+    logger.debug("Expanding playlist %s", playlist_id[:8])
     try:
         pl_data = _state.sp.playlist(playlist_id, fields="snapshot_id,name")
         snapshot_id = pl_data.get("snapshot_id", "")
@@ -115,7 +115,7 @@ def load_cached_playlist_tracks(playlist_id: str) -> list:
         try:
             cache_file.parent.mkdir(parents=True, exist_ok=True)
             cache_file.write_text(json.dumps(tracks, ensure_ascii=False), encoding="utf-8")
-            logger.info("Cached %d tracks to %s", len(tracks), cache_file)
+            logger.debug("Cached %d tracks to %s", len(tracks), cache_file)
         except Exception as e:
             logger.warning("Failed to write cache file: %s", e)
     return tracks

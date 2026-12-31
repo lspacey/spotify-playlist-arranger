@@ -62,7 +62,9 @@ def _make_track(track_id: str, uri: str, name: str, artist: str = "Artist") -> d
 
 def _run(aw):
     """Run an async awaitable synchronously (no pytest-asyncio needed)."""
-    return asyncio.get_event_loop().run_until_complete(aw)
+    # asyncio.run() closes the loop AND shuts down its default executor, so
+    # asyncio.to_thread worker threads do not outlive the test.
+    return asyncio.run(aw)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

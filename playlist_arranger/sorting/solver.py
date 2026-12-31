@@ -837,7 +837,7 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
         settings = load_settings()
 
     def _log(msg: str) -> None:
-        logger.info("%s", msg)
+        logger.debug("%s", msg)
         if progress_cb:
             progress_cb(msg)
 
@@ -1076,6 +1076,7 @@ def _run_smart_sorting(db: dict, descs: list, pl_id: str, pl_name: str,
 
         ordered = best_order
         _log(f"Best cost: {best_cost:.4f}")
+        logger.info("Sort finished: %d tracks, best cost %.4f", n_total, best_cost)
         _LAST_SCORING_DIAGNOSTICS = model.diagnostics(ordered)
         for name, info in _LAST_SCORING_DIAGNOSTICS.items():
             _log(

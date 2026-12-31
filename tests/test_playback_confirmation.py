@@ -324,7 +324,7 @@ def test_confirm_playback_no_offset_warning():
     snap = _snap(True, progress_ms=120)
     with patch("playlist_arranger.sources.spotify_source.playback_snapshot", return_value=snap):
         with unittest.TestCase().assertLogs(
-            "playlist_arranger.sources.spotify_source", level="INFO"
+            "playlist_arranger.sources.spotify_source", level="DEBUG"
         ) as logs:
             confirmed, _ = confirm_playback(
                 fake_sp, device_id="dev1", expected_track_id="abc",

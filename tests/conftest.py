@@ -1,9 +1,16 @@
 """pytest session-level fixtures — diagnostics, cleanup, and anti-hang guards."""
 
+import os
 import pathlib
 import sys
+import tempfile
 import threading
 import logging
+
+# Keep test runs out of the production log (logs/app.log).  Must be set before
+# playlist_arranger.config is imported, since LOG_FILE is resolved at import.
+os.environ["LOG_FILE"] = str(pathlib.Path(tempfile.gettempdir()) / "playlist_arranger_tests.log")
+os.environ.setdefault("SPOTIFY_TRACE", "0")
 
 import pytest
 
@@ -31,10 +38,11 @@ def pytest_sessionfinish(session, exitstatus):
         exitstatus, len(live_threads), len(non_daemon), len(daemon),
     )
 
-    # asyncio event-loop helper threads are created by the standard library
-    # (not user code) and are cleaned up at interpreter shutdown — tolerate them.
+    # Debugger helper threads are tolerated.  asyncio_N executor workers are
+    # NOT: they mean a test ran a loop without asyncio.run() (no
+    # shutdown_default_executor) — use asyncio.run() in tests.
     _KNOWN_NON_LEAK_THREAD_NAMES = frozenset(
-        {"asyncio_0", "pydevd.CommandThread", "pydevd.Reader",
+        {"pydevd.CommandThread", "pydevd.Reader",
          "pydevd.Writer", "StdErr"}
     )
     extra = [

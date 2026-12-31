@@ -367,7 +367,7 @@ class LiveAnalyzeContext:
             try:
                 t0 = time.time()
                 save_track_worker(track_info=track_info, playlist_name="Now Playing", playlist_uri="",
-                                  y_full=y_full, status_cb=lambda msg: logger.info("NP: %s", msg))
+                                  y_full=y_full, status_cb=lambda msg: logger.debug("NP: %s", msg))
                 elapsed = time.time() - t0
                 audio_s = len(y_full) / max(22050, 1)
                 logger.info("Analysis complete: %s, %ds audio, took %.2fs",
@@ -394,7 +394,7 @@ class LiveAnalyzeContext:
             self._analyze_worker_queue.append({"track_info": track_info, "y_full": y_full})
             n = len(self._analyze_worker_queue)
             if n > 1:
-                logger.info("Analyze worker queue: %d pending tasks (appended '%s')",
+                logger.debug("Analyze worker queue: %d pending tasks (appended '%s')",
                             n, track_info.get("name", "?")[:30] if track_info else "?")
             if not self._analyze_worker_busy:
                 self._analyze_worker_busy = True
@@ -444,7 +444,7 @@ class LiveAnalyzeContext:
         Does NOT discard the buffer — the caller must call flush_before_stop()
         first to flush any collected audio data before calling this."""
         self._analyze_poll_stop.set()
-        logger.info("Analyze poll thread stopped")
+        logger.debug("Analyze poll thread stopped")
 
     def on_capture_device_changed(self, track_info=None):
         """Re-align the current buffer after the capture stream moved device.

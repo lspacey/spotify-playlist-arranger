@@ -198,8 +198,7 @@ class TestConnectTriggersDeviceRefresh:
             self.mock_ui.timer = _fake_timer
 
             try:
-                loop = asyncio.get_event_loop()
-                loop.run_until_complete(on_click())
+                asyncio.run(on_click())
             finally:
                 self.mock_ui.timer = saved_timer
 

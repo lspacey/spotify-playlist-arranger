@@ -18,6 +18,8 @@ from nicegui import ui
 from playlist_arranger.ui import table_pagination as _tp
 
 logger = logging.getLogger(__name__)
+# Playlists whose rows/tracks mismatch was already logged (avoid per-tick spam).
+_MISMATCH_LOGGED: set = set()
 
 # ── Injected dependencies (wired by playlist_source.py at module init) ────────
 _state = None              # playlist_arranger.ui.state module ref
@@ -337,11 +339,13 @@ def show_track_compact_table(tracks, pl_id, pl_name, set_page_cb):
             if cached_rows is not None and cached_table is not None:
                 rows = cached_rows
                 track_table = cached_table
-                logger.debug("_refresh_status_cells(%s): tracks/rows length mismatch "
-                             "(%d vs %d) — refreshed from playlist cache",
+                if pl_id not in _MISMATCH_LOGGED:
+                    _MISMATCH_LOGGED.add(pl_id)
+                    logger.debug("_refresh_status_cells(%s): tracks/rows length mismatch "
+                             "(%d vs %d) — refreshed from playlist cache (logged once)",
                              pl_id[:8] if pl_id else "?", len(tracks), len(rows))
             else:
-                logger.debug("_refresh_status_cells(%s): tracks/rows length mismatch "
+                logger.warning("_refresh_status_cells(%s): tracks/rows length mismatch "
                              "(%d vs %d) and no cache fallback — skipping tick",
                              pl_id[:8] if pl_id else "?", len(tracks), len(rows))
                 return

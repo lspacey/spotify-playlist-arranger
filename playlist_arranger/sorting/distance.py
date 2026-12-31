@@ -721,11 +721,14 @@ def _dump_distance_csv(
                     f"{track_names[i] or '?'} [{track_ids[i][:12] if track_ids[i] else '?'}]"
                 ] + [f"{float(D[i, j]):.6f}" if i != j else "0.000000" for j in range(n)]
                 writer.writerow(row)
-        logger.info("Distance matrix dumped to %s", csv_path)
+        logger.debug("Distance matrix dumped to %s", csv_path)
         return str(csv_path)
     except Exception:
         logger.exception("Failed to write distance matrix CSV")
         return None
+
+
+_MPL_WARNED = False
 
 
 def _render_distance_histogram(
@@ -745,8 +748,11 @@ def _render_distance_histogram(
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-    except Exception:
-        logger.exception("Failed to import matplotlib — histogram skipped")
+    except Exception as exc:
+        global _MPL_WARNED
+        if not _MPL_WARNED:
+            _MPL_WARNED = True
+            logger.warning("matplotlib unavailable (%s) — distance histograms disabled", exc)
         return None
 
     if cache_dir is None:
@@ -768,7 +774,7 @@ def _render_distance_histogram(
         fig.tight_layout()
         fig.savefig(str(png_path), dpi=100)
         plt.close(fig)
-        logger.info("Distance histogram saved to %s", png_path)
+        logger.debug("Distance histogram saved to %s", png_path)
         return str(png_path)
     except Exception:
         logger.exception("Failed to render distance histogram")

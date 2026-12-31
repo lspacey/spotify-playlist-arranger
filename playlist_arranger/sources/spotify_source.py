@@ -608,7 +608,7 @@ def confirm_playback(sp, device_id=None, expected_track_id=None, timeout_s=None,
             track_ok = (expected_track_id is None) or (snap.get("track_id") == expected_track_id)
             device_ok = (device_id is None) or (snap.get("device_id") == device_id)
             if is_playing and progress_ok and track_ok and device_ok:
-                logger.info(
+                logger.debug(
                     "confirm_playback: CONFIRMED after %.1fs — device='%s', track='%s'",
                     time.time() - start, snap.get("device_name"), snap.get("track_name"),
                 )
@@ -694,6 +694,16 @@ def _get_device_list(sp):
     _DEVICE_LIST_CACHE["ts"] = now
     _DEVICE_LIST_CACHE["devices"] = devices
     return devices
+
+
+def _log_play_ok(path, device_id, target, snap):
+    """Single INFO line for a confirmed play (details are at DEBUG)."""
+    snap = snap or {}
+    logger.info(
+        "Playback confirmed: path=%s device=%r track=%r",
+        path, (target or {}).get("name") or snap.get("device_name") or device_id,
+        snap.get("track_name") or snap.get("track_id"),
+    )
 
 
 def play_track_on_device(sp, track_uri, device_id=None, confirm=True) -> tuple:
@@ -793,7 +803,7 @@ def play_track_on_device(sp, track_uri, device_id=None, confirm=True) -> tuple:
                 f"Target Spotify device '{device_id}' (name={target.get('name')!r}) is "
                 "restricted and accepts no Web API commands"
             )
-        logger.info(
+        logger.debug(
             "play_track_on_device: target device id=%s name=%r is_active=%s",
             device_id, (target or {}).get("name"), (target or {}).get("is_active"),
         )
@@ -813,10 +823,10 @@ def play_track_on_device(sp, track_uri, device_id=None, confirm=True) -> tuple:
     # Step 3 — play + confirm.
     paths_attempted.append("play")
     _issue_play()
-    logger.info("play_track_on_device: play command accepted (204/202)")
+    logger.debug("play_track_on_device: play command accepted (204/202)")
     ok, last_snapshot = _confirm()
     if ok:
-        logger.info("play_track_on_device: path='play' confirmed")
+        _log_play_ok("play", device_id, target, last_snapshot)
         return "play", last_snapshot
 
     # Step 3a — the play command was not confirmed: re-check the device list now
@@ -858,7 +868,7 @@ def play_track_on_device(sp, track_uri, device_id=None, confirm=True) -> tuple:
         )
         ok, last_snapshot = _confirm()
         if ok:
-            logger.info("play_track_on_device: path='resume' confirmed")
+            _log_play_ok("resume", device_id, target, last_snapshot)
             return "resume", last_snapshot
 
     # Step 4 — transfer (force_play=True) + replay + confirm.
@@ -869,7 +879,7 @@ def play_track_on_device(sp, track_uri, device_id=None, confirm=True) -> tuple:
     _issue_play()
     ok, last_snapshot = _confirm()
     if ok:
-        logger.info("play_track_on_device: path='transfer+play' confirmed")
+        _log_play_ok("transfer+play", device_id, target, last_snapshot)
         return "transfer+play", last_snapshot
 
     # Step 5 — queue + next + confirm (longer timeout; this path is slower).
@@ -882,7 +892,7 @@ def play_track_on_device(sp, track_uri, device_id=None, confirm=True) -> tuple:
     _player_request(sp, "POST", "me/player/next", params={"device_id": device_id} if device_id else None)
     ok, last_snapshot = _confirm(timeout_s=PLAYBACK_CONFIRM_TIMEOUT_S * 2)
     if ok:
-        logger.info("play_track_on_device: path='queue+next' confirmed")
+        _log_play_ok("queue+next", device_id, target, last_snapshot)
         return "queue+next", last_snapshot
 
     # Step 6 — give up.

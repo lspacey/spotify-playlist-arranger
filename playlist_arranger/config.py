@@ -115,7 +115,7 @@ REDIRECT_URI = os.getenv("SPOTIPY_REDIRECT_URI", "http://127.0.0.1:8888/callback
 
 # Enables verbose raw player-command tracing (request/response status + bodies).
 # Set to 0 once the playback problem is resolved.
-SPOTIFY_TRACE = os.getenv("SPOTIFY_TRACE", "1").strip() not in ("", "0", "false", "False")
+SPOTIFY_TRACE = os.getenv("SPOTIFY_TRACE", "0").strip() not in ("", "0", "false", "False")
 
 # Playback start-confirmation polling (GET /me/player after a player command).
 PLAYBACK_CONFIRM_TIMEOUT_S = 10.0
@@ -255,8 +255,18 @@ else:
 DURATION_TOLERANCE = 0.10  # 10%
 
 # ─── Logging ──────────────────────────────────────────────────────────────────
-LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").strip()
-LOG_FILE = HOME_DIR / "logs" / "app.log"
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO"
+# File log level defaults to LOG_LEVEL; set LOG_FILE_LEVEL=DEBUG for a
+# detailed file log while keeping the console quiet.
+LOG_FILE_LEVEL = os.getenv("LOG_FILE_LEVEL", LOG_LEVEL).strip().upper() or LOG_LEVEL
+# LOG_FILE override lets tests (and parallel instances) write elsewhere.
+LOG_FILE = pathlib.Path(os.getenv("LOG_FILE") or (HOME_DIR / "logs" / "app.log"))
+
+
+def _parse_level(name: str, default: int = logging.INFO) -> int:
+    """Map a level name to its int; unknown names fall back to *default*."""
+    level = logging.getLevelName(name)
+    return level if isinstance(level, int) else default
 
 
 class RetryRotatingFileHandler(RotatingFileHandler):
@@ -333,26 +343,32 @@ def setup_logging() -> None:
 
     # Console handler — respects LOG_LEVEL
     console = logging.StreamHandler()
-    console.setLevel(getattr(logging, LOG_LEVEL, logging.INFO))
+    console.setLevel(_parse_level(LOG_LEVEL))
     console.setFormatter(logging.Formatter(
         "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     ))
     root_logger.addHandler(console)
 
-    # Rotating file handler — always DEBUG for maximum detail.
-    # ``delay=True`` defers opening the log file until the first emit(),
-    # which shrinks the window where the file handle is held open and
-    # reduces the chance of PermissionError during rollover on Windows.
+    # Rotating file handler — level follows LOG_FILE_LEVEL (default:
+    # LOG_LEVEL).  ``delay=True`` defers opening the log file until the first
+    # emit(), shrinking the window where the handle is held open and reducing
+    # the chance of PermissionError during rollover on Windows.
     file_handler = RetryRotatingFileHandler(
         str(LOG_FILE), maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8",
         delay=True,
     )
-    file_handler.setLevel(logging.DEBUG)
+    file_handler.setLevel(_parse_level(LOG_FILE_LEVEL))
     file_handler.setFormatter(logging.Formatter(
         "%(asctime)s [%(levelname)s] %(name)s (%(filename)s:%(lineno)d): %(message)s",
     ))
     root_logger.addHandler(file_handler)
+    # Do not also propagate to the root logger (avoids duplicate lines when a
+    # third-party library calls logging.basicConfig()).
+    root_logger.propagate = False
+    for bad, val in (("LOG_LEVEL", LOG_LEVEL), ("LOG_FILE_LEVEL", LOG_FILE_LEVEL)):
+        if not isinstance(logging.getLevelName(val), int):
+            root_logger.warning("Unknown %s=%r — using INFO", bad, val)
 
 
 # ─── Settings dataclass ───────────────────────────────────────────────────────

@@ -115,7 +115,7 @@ def save_stats_cache(result: StatsResult) -> str:
             entry["mood_mode"] = comp.mood_mode
         data["components"][name] = entry
     cache_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    logger.info("Stats cache saved to %s", cache_path)
+    logger.debug("Stats cache saved to %s", cache_path)
     return str(cache_path)
 
 
@@ -171,7 +171,7 @@ def load_stats_cache(playlist_id: str, snapshot_id: str) -> StatsResult | None:
             histogram_edges=cdata.get("histogram_edges", []),
             mood_mode=cdata.get("mood_mode", ""),
         )
-    logger.info("Loaded stats cache from %s (%d components)", cache_path, len(result.components))
+    logger.debug("Loaded stats cache from %s (%d components)", cache_path, len(result.components))
     return result
 
 
